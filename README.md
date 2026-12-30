@@ -13,7 +13,8 @@ virtualized list that stays smooth with tens of thousands of rows.
   (`splunk_submit_query` + paging, 2,000/page, up to 50,000 rows); field
   summary and timeline run in parallel.
 - **Timeline** — `| timechart` of the base search, span follows the time
-  window preset (1h / 6h / 24h / 7d). Click a bucket to add a filter chip.
+  window preset (1h / 6h / 24h / 7d). Click a bucket to select that time
+  window (it is highlighted).
 - **Fields drawer** — grouped field facets with counts; click `+`/`−` to
   add/remove filter chips (no server round-trip for chip filtering).
 - **Local Grep** — switch the SPL bar to GREP mode (click its left label)
@@ -151,7 +152,7 @@ Splunk MCP サーバー向けの GPUI (Rust) フロントエンドです。SPL�
   フィールド概要とタイムラインは並列に実行します。
 - **タイムライン** — ベース検索への `| timechart` で、span は時間窓
   プリセット（1h / 6h / 24h / 7d）に追従します。バケットをクリックすると
-  フィルタチップを追加します。
+  その時間窓を選択します（選択中は強調表示）。
 - **フィールドドロワー** — 件数付きのフィールド概要をグループ表示。
   `+`/`−` クリックでフィルタチップの追加/除外ができ（サーバ往復なし）、
   チップ絞り込みはローカル索引で行います。
