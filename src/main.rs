@@ -452,19 +452,20 @@ fn grep_filter(
 /// 2000-bucket timechart over an unbounded range).
 /// Start looping the bundled break music (`assets/break.m4a`) at low volume.
 /// Returns None silently when the file or an audio device is unavailable.
-fn start_boss_audio() -> Option<(rodio::OutputStream, rodio::Sink)> {
+fn start_boss_audio(volume: f32) -> Option<(rodio::OutputStream, rodio::Sink)> {
     fn try_play<R: std::io::Read + std::io::Seek + Send + Sync + 'static>(
         reader: R,
+        volume: f32,
     ) -> Option<(rodio::OutputStream, rodio::Sink)> {
         let source = rodio::Decoder::new(reader).ok()?;
         let (stream, handle) = rodio::OutputStream::try_default().ok()?;
         let sink = rodio::Sink::try_new(&handle).ok()?;
-        sink.set_volume(0.25);
+        sink.set_volume(volume);
         sink.append(source.repeat_infinite());
         Some((stream, sink))
     }
     // Embedded asset first (single-exe distribution), then files on disk.
-    if let Some(x) = try_play(std::io::Cursor::new(include_bytes!("../assets/break.m4a") as &[u8])) {
+    if let Some(x) = try_play(std::io::Cursor::new(include_bytes!("../assets/break.m4a") as &[u8]), volume) {
         return Some(x);
     }
     let mut candidates: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("assets/break.m4a")];
@@ -475,7 +476,30 @@ fn start_boss_audio() -> Option<(rodio::OutputStream, rodio::Sink)> {
         }
     }
     let file = candidates.iter().find_map(|p| std::fs::File::open(p).ok())?;
-    try_play(std::io::BufReader::new(file))
+    try_play(std::io::BufReader::new(file), volume)
+}
+
+/// Breathing-guide phase for elapsed break time: 4s inhale, 6s exhale.
+/// Returns (label, circle diameter px) with smoothstep easing.
+fn breath_phase(elapsed_secs: f32) -> (&'static str, f32) {
+    fn smooth(k: f32) -> f32 {
+        k * k * (3.0 - 2.0 * k)
+    }
+    let t = elapsed_secs.rem_euclid(10.0);
+    if t < 4.0 {
+        ("吸って…", 120.0 * (0.65 + 0.35 * smooth(t / 4.0)))
+    } else {
+        ("吐いて…", 120.0 * (1.0 - 0.35 * smooth((t - 4.0) / 6.0)))
+    }
+}
+
+/// Small pill button used on the break screen.
+fn boss_btn(id: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+    div().id(id).px(px(8.)).py(px(2.)).rounded_sm().cursor_pointer().text_xs()
+        .bg(rgb(if active { ACCENT } else { PANEL2 }))
+        .border_1().border_color(rgb(BORDER))
+        .text_color(rgb(if active { 0x1a1206 } else { TEXT }))
+        .hover(|s| s.bg(rgb(BORDER)))
 }
 
 fn downsample(values: &[u32], target: usize) -> Vec<u32> {
@@ -619,6 +643,18 @@ struct SplunkFront {
     run_started: Option<std::time::Instant>,
     boss_mode: bool,
     boss_audio: Option<(rodio::OutputStream, rodio::Sink)>,
+    boss_muted: bool,
+    boss_volume: f32,
+    break_started: Option<std::time::Instant>,
+    break_timer_secs: Option<u64>,
+    break_done: bool,
+    break_gen: usize,
+    breath_guide: bool,
+    work_started: std::time::Instant,
+    rest_banner: bool,
+    rest_banner_since: Option<std::time::Instant>,
+    rest_reminder: bool,
+    idle_loops_started: bool,
     index: LocalIndex,
     settings_open: bool,
     settings_scroll: ScrollHandle,
@@ -709,6 +745,18 @@ impl SplunkFront {
             run_started: None,
             boss_mode: false,
             boss_audio: None,
+            boss_muted: false,
+            boss_volume: 0.25,
+            break_started: None,
+            break_timer_secs: None,
+            break_done: false,
+            break_gen: 0,
+            breath_guide: true,
+            work_started: std::time::Instant::now(),
+            rest_banner: false,
+            rest_banner_since: None,
+            rest_reminder: true,
+            idle_loops_started: false,
             index,
             settings_open: false,
             settings_scroll: ScrollHandle::default(),
@@ -855,15 +903,33 @@ impl SplunkFront {
             return;
         }
         if self.boss_mode {
-            if ks.key == "f9" {
-                self.toggle_boss(cx);
+            match ks.key.as_str() {
+                "f9" => self.toggle_boss_inner(cx, ks.modifiers.shift),
+                "m" => {
+                    self.boss_muted = !self.boss_muted;
+                    self.apply_boss_volume();
+                }
+                "+" | "=" => {
+                    self.boss_volume = (self.boss_volume + 0.05).min(1.0);
+                    self.apply_boss_volume();
+                }
+                "-" | "_" => {
+                    self.boss_volume = (self.boss_volume - 0.05).max(0.0);
+                    self.apply_boss_volume();
+                }
+                "1" => self.set_break_timer(Some(5 * 60)),
+                "2" => self.set_break_timer(Some(10 * 60)),
+                "3" => self.set_break_timer(Some(25 * 60)),
+                "0" => self.set_break_timer(None),
+                "b" => self.breath_guide = !self.breath_guide,
+                _ => {}
             }
             cx.notify();
             return;
         }
         let spl_focused = self.spl_input.focus_handle(cx).is_focused(window);
         match ks.key.as_str() {
-            "f9" => self.toggle_boss(cx),
+            "f9" => self.toggle_boss_inner(cx, ks.modifiers.shift),
             "enter" => {
                 if spl_focused {
                     // Editing the SPL bar: Enter runs it (unless IME is composing).
@@ -1150,13 +1216,103 @@ impl SplunkFront {
     }
 
     fn toggle_boss(&mut self, cx: &mut Context<Self>) {
+        self.toggle_boss_inner(cx, false);
+    }
+
+    /// Enter/exit the break screen. `silent` (Shift+F9) enters muted —
+    /// the actual boss-switch behavior; plain F9 keeps the music.
+    fn toggle_boss_inner(&mut self, cx: &mut Context<Self>, silent: bool) {
+        if silent && !self.boss_mode {
+            self.boss_muted = true;
+        }
         self.boss_mode = !self.boss_mode;
+        self.break_gen += 1;
         if self.boss_mode {
-            self.boss_audio = start_boss_audio();
+            self.break_started = Some(std::time::Instant::now());
+            self.break_done = false;
+            self.rest_banner = false;
+            self.rest_banner_since = None;
+            self.boss_audio = start_boss_audio(self.boss_volume);
+            self.apply_boss_volume();
+            self.spawn_break_ticker(cx);
         } else {
             self.boss_audio = None;
+            self.break_started = None;
+            self.work_started = std::time::Instant::now();
         }
         cx.notify();
+    }
+
+    fn apply_boss_volume(&self) {
+        if let Some((_, sink)) = &self.boss_audio {
+            sink.set_volume(if self.boss_muted { 0.0 } else { self.boss_volume });
+        }
+    }
+
+    /// Set (or clear) the break countdown; setting restarts it from now.
+    fn set_break_timer(&mut self, secs: Option<u64>) {
+        self.break_timer_secs = secs;
+        self.break_done = false;
+        if self.boss_mode {
+            self.break_started = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 100ms ticker while resting: countdown completion + animated redraw
+    /// (breathing guide). Invalidated via break_gen on exit.
+    fn spawn_break_ticker(&mut self, cx: &mut Context<Self>) {
+        let gen = self.break_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if view.break_gen != gen || !view.boss_mode {
+                            return false;
+                        }
+                        if let (Some(start), Some(limit)) =
+                            (view.break_started, view.break_timer_secs)
+                        {
+                            if !view.break_done && start.elapsed().as_secs() >= limit {
+                                view.break_done = true;
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Periodic idle check (spawned once from render): after 20 minutes
+    /// of continuous work, suggest the 20-20-20 eye rest via a banner.
+    /// The banner auto-hides after 30s; dismissing snoozes for 20 minutes.
+    fn idle_tick(&mut self, cx: &mut Context<Self>) {
+        if self.boss_mode || !self.rest_reminder {
+            return;
+        }
+        if self.rest_banner {
+            let expired = self
+                .rest_banner_since
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(30))
+                .unwrap_or(false);
+            if expired {
+                self.rest_banner = false;
+                self.rest_banner_since = None;
+                cx.notify();
+            }
+        } else if self.work_started.elapsed() >= std::time::Duration::from_secs(20 * 60) {
+            self.rest_banner = true;
+            self.rest_banner_since = Some(std::time::Instant::now());
+            cx.notify();
+        }
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -1950,7 +2106,45 @@ impl Render for SplunkFront {
             let fh = self.chat_input.focus_handle(cx);
             window.focus(&fh, cx);
         }
+        if !self.boss_mode && !self.idle_loops_started {
+            self.idle_loops_started = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let alive = this
+                        .update(cx, |view, cx| {
+                            view.idle_tick(cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if self.boss_mode {
+            let elapsed = self.break_started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+            let time_text = match self.break_timer_secs {
+                Some(limit) if self.break_done => "F9 / クリックで戻る".to_string(),
+                Some(limit) => {
+                    let remain = limit.saturating_sub(elapsed);
+                    format!("残り {:02}:{:02}", remain / 60, remain % 60)
+                }
+                None => format!("経過 {:02}:{:02}", elapsed / 60, elapsed % 60),
+            };
+            let (breath_label, breath_d) = match self.break_started {
+                Some(s) => breath_phase(s.elapsed().as_secs_f32()),
+                None => ("", 120.0),
+            };
+            let sound_label = if self.boss_muted {
+                "音声 OFF".to_string()
+            } else {
+                format!("音声 ON {}%", (self.boss_volume * 100.0) as u32)
+            };
             return div()
                 .id("boss")
                 .size_full()
@@ -1968,17 +2162,132 @@ impl Render for SplunkFront {
                         .top_0()
                         .size_full(),
                 )
+                .when(self.breath_guide, |d| {
+                    d.child(
+                        div().absolute().left_0().right_0().top_0().bottom_0()
+                            .flex().items_center().justify_center()
+                            .child(
+                                div().w(px(breath_d)).h(px(breath_d)).rounded_full()
+                                    .bg(rgb(ACCENT)).opacity(0.30),
+                            ),
+                    )
+                })
                 .child(
                     div().absolute().left_0().right_0().bottom_0()
-                        .flex().flex_col().items_center().gap(px(6.)).pb(px(40.))
-                        .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("休憩中"))
-                        .child(div().text_xs().text_color(rgb(DIM)).child("F9 / クリックで戻る")),
+                        .flex().flex_col().items_center().gap(px(8.)).pb(px(36.))
+                        .when(self.breath_guide, |d| {
+                            d.child(div().text_sm().text_color(rgb(TEXT)).child(breath_label))
+                        })
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(rgb(TEXT))
+                            .child(if self.break_done { "おつかれさまでした" } else { "休憩中" }))
+                        .child(div().text_sm().text_color(rgb(TEXT)).child(time_text))
+                        .child(
+                            div().flex().flex_row().gap(px(6.)).items_center()
+                                .child(boss_btn("boss-timer-5", self.break_timer_secs == Some(5 * 60))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_break_timer(Some(5 * 60));
+                                        cx.notify();
+                                    }))
+                                    .child("5分"))
+                                .child(boss_btn("boss-timer-10", self.break_timer_secs == Some(10 * 60))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_break_timer(Some(10 * 60));
+                                        cx.notify();
+                                    }))
+                                    .child("10分"))
+                                .child(boss_btn("boss-timer-25", self.break_timer_secs == Some(25 * 60))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_break_timer(Some(25 * 60));
+                                        cx.notify();
+                                    }))
+                                    .child("25分"))
+                                .child(boss_btn("boss-timer-off", self.break_timer_secs.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_break_timer(None);
+                                        cx.notify();
+                                    }))
+                                    .child("タイマーなし"))
+                                .child(boss_btn("boss-vol-down", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.boss_volume = (this.boss_volume - 0.05).max(0.0);
+                                        this.apply_boss_volume();
+                                        cx.notify();
+                                    }))
+                                    .child("−"))
+                                .child(boss_btn("boss-sound", !self.boss_muted)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.boss_muted = !this.boss_muted;
+                                        this.apply_boss_volume();
+                                        cx.notify();
+                                    }))
+                                    .child(sound_label))
+                                .child(boss_btn("boss-vol-up", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.boss_volume = (this.boss_volume + 0.05).min(1.0);
+                                        this.apply_boss_volume();
+                                        cx.notify();
+                                    }))
+                                    .child("+"))
+                                .child(boss_btn("boss-breath", self.breath_guide)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.breath_guide = !this.breath_guide;
+                                        cx.notify();
+                                    }))
+                                    .child("呼吸ガイド")),
+                        )
+                        .child(div().text_xs().text_color(rgb(DIM))
+                            .child("F9 / クリックで戻る ・ M: 音声 ・ +/−: 音量 ・ 1/2/3/0: タイマー ・ B: 呼吸ガイド ・ Shift+F9: 無音で入る")),
                 )
                 .into_any_element();
         }
+        let rest_banner_el: AnyElement = if self.rest_banner && self.rest_reminder {
+            div().id("rest-banner").absolute().top(px(10.)).left_0().right_0()
+                .flex().justify_center()
+                .child(
+                    div().flex().flex_row().items_center().gap(px(8.))
+                        .px(px(12.)).py(px(6.)).rounded_full()
+                        .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER)).shadow_lg()
+                        .child(div().text_xs().child("20分経ちました — 20秒、遠くを見ましょう"))
+                        .child(
+                            div().id("rest-banner-go").px(px(8.)).py(px(2.)).rounded_sm()
+                                .bg(rgb(ACCENT)).text_xs().font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x1a1206)).cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_break_timer(Some(20));
+                                    this.toggle_boss(cx);
+                                }))
+                                .child("休憩する"),
+                        )
+                        .child(
+                            div().id("rest-banner-close").px(px(6.)).py(px(2.)).rounded_sm()
+                                .cursor_pointer().text_xs().text_color(rgb(DIM))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.rest_banner = false;
+                                    this.rest_banner_since = None;
+                                    this.work_started = std::time::Instant::now();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
         div()
             .id("root")
             .size_full()
+            .relative()
             .flex().flex_col()
             .bg(rgb(BG)).text_color(rgb(TEXT)).text_sm()
             .track_focus(&self.focus_handle)
@@ -1989,6 +2298,7 @@ impl Render for SplunkFront {
             .child(self.render_chips(cx))
             .child(self.render_logs(window, cx))
             .child(self.render_input(window, cx))
+            .child(rest_banner_el)
             .into_any_element()
     }
 }
@@ -2352,6 +2662,61 @@ mod tests {
             view.begin_run(cx);
             assert_eq!(view.spl, "index=_test_abc");
             assert!(view.loading);
+        }).unwrap();
+    }
+
+    #[test]
+    fn breath_phase_inhale_exhale() {
+        let (label, d0) = breath_phase(0.0);
+        assert_eq!(label, "吸って…");
+        assert!(d0 < 90.0, "d0={d0}");
+        let (label, d4) = breath_phase(4.0);
+        assert_eq!(label, "吐いて…");
+        assert!((d4 - 120.0).abs() < 0.01, "d4={d4}");
+        let (label, d7) = breath_phase(7.0);
+        assert_eq!(label, "吐いて…");
+        assert!(d7 < d4 && d7 > 90.0, "d7={d7}");
+        let (label, _) = breath_phase(10.0);
+        assert_eq!(label, "吸って…");
+    }
+
+    #[gpui::test]
+    async fn boss_keys_mute_timer_breath(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, window, cx| {
+            let fh = view.focus_handle.clone();
+            window.focus(&fh, cx);
+        }).unwrap();
+        cx.simulate_keystrokes(window.into(), "f9");
+        cx.simulate_keystrokes(window.into(), "m");
+        let muted = window.update(cx, |view, _, _| view.boss_muted).unwrap();
+        assert!(muted);
+        cx.simulate_keystrokes(window.into(), "1");
+        let timer = window.update(cx, |view, _, _| view.break_timer_secs).unwrap();
+        assert_eq!(timer, Some(5 * 60));
+        cx.simulate_keystrokes(window.into(), "b");
+        let breath = window.update(cx, |view, _, _| view.breath_guide).unwrap();
+        assert!(!breath);
+        cx.simulate_keystrokes(window.into(), "f9");
+        let off = window.update(cx, |view, _, _| view.boss_mode).unwrap();
+        assert!(!off);
+    }
+
+    #[gpui::test]
+    async fn rest_banner_after_20min_work(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            view.work_started =
+                std::time::Instant::now() - std::time::Duration::from_secs(21 * 60);
+            view.rest_banner = false;
+            view.idle_tick(cx);
+            assert!(view.rest_banner);
+            // Dismiss path resets the work clock: no immediate re-banner.
+            view.rest_banner = false;
+            view.rest_banner_since = None;
+            view.work_started = std::time::Instant::now();
+            view.idle_tick(cx);
+            assert!(!view.rest_banner);
         }).unwrap();
     }
 

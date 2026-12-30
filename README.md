@@ -30,8 +30,13 @@ virtualized list that stays smooth with tens of thousands of rows.
   generates SPL, validates it statically, runs it, and retries with
   feedback on errors or zero results (max 3 attempts). No key configured?
   SPL search, Grep, and chip filtering still work.
-- **Boss switch** — F9 or the 休憩 button shows a calm break screen
-  (image + ambient piano loop, both embedded in the binary).
+- **Break mode (boss switch)** — F9 or the 休憩 button shows a calm break
+  screen (image + ambient piano loop, both embedded in the binary).
+  While resting: `M` toggles sound, `+`/`−` adjust volume, `1`/`2`/`3`/`0`
+  set a 5/10/25-minute (or no) timer with countdown, `B` toggles a
+  breathing guide (4s in / 6s out), and `Shift+F9` enters silently.
+  After 20 minutes of work a gentle banner suggests the 20-20-20 eye
+  rest (20 seconds looking into the distance).
 - **IME-capable text inputs** with horizontal scroll-to-cursor.
 
 At startup the app only shows local mock rows — it never touches the
@@ -171,6 +176,11 @@ Splunk MCP サーバー向けの GPUI (Rust) フロントエンドです。SPL�
   キーが無くても SPL 検索・Grep・チップ絞り込みはそのまま使えます。
 - **休憩モード（ボススイッチ）** — F9キーまたは「休憩」ボタンで、静かな
   絵と生成ピアノのループ音楽（どちらもexeに埋め込み済み）を全画面表示します。
+  休憩中は `M` で音声切替、`+`/`−` で音量調整、`1`/`2`/`3`/`0` で
+  5分/10分/25分（またはタイマーなし）を設定でき、カウントダウン表示と
+  呼吸ガイド（吸う4秒/吐く6秒、`B`で切替）があります。`Shift+F9` で
+  無音で入ります。作業20分経過すると、20-20-20（20秒間遠くを見る）
+  目の休憩をそっと促すバナーが出ます。
 - **IME対応テキスト入力** — 変換中Enterで送信せず、横スクロールで
   カーソルに追従します。
 
