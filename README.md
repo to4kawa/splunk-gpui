@@ -4,7 +4,7 @@ A GPUI (Rust) front-end for a [Splunk MCP](https://www.splunk.com/) server.
 Type SPL (or a natural-language instruction), and browse the results in a
 virtualized list that stays smooth with tens of thousands of rows.
 
-![demo](assets/break.png)
+![splunk-gpui main screen (mock data)](assets/screenshot.png)
 
 ## Features
 
