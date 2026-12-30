@@ -69,6 +69,12 @@ Settings UI values override the environment variables. A bare MCP token
 is sent as `Bearer <token>`; a value already starting with `Bearer ` is
 used as-is. Credentials never leave the app process and are never logged.
 
+## License
+
+The code is released under the MIT License (see `LICENSE`). The break-screen
+image and music under `assets/` (`break.png`, `break.m4a`) are dedicated to
+the public domain under CC0 1.0 (see `assets/CC0-1.0.txt`).
+
 ## Toolchain
 
 `gpui` / `gpui_platform` are pinned to 0.3.0. gpui-macros 0.3 needs
