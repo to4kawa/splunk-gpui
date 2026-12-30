@@ -68,6 +68,11 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     scroll_offset: Pixels,
+    /// Display-only masking (password-style): content is kept verbatim,
+    /// but prepaint renders one bullet per char. Cursor/selection byte
+    /// indices are remapped to bullet display indices (exact for ASCII
+    /// secrets; mouse hit-testing stays approximate in masked mode).
+    masked: bool,
 }
 
 /// Keep the cursor visible: scroll just enough so `cursor_x` is inside
@@ -96,6 +101,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             scroll_offset: px(0.),
+            masked: false,
         }
     }
 
@@ -110,6 +116,15 @@ impl TextInput {
     pub fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
         self.placeholder = placeholder.into();
         cx.notify();
+    }
+
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        self.masked = masked;
+        cx.notify();
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
     }
 
     #[allow(dead_code)]
@@ -584,22 +599,31 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
+        const BULLET: &str = "•";
+        let masked = input.masked && !content.is_empty();
         let (display_text, text_color) = if content.is_empty() {
             // Placeholder in the app's dim tone (#9aa5b8 approx).
             (input.placeholder.clone(), gpui::hsla(0.61, 0.14, 0.66, 1.0))
+        } else if masked {
+            (BULLET.repeat(content.chars().count()).into(), style.color)
         } else {
-            (content, style.color)
+            (content.clone(), style.color)
         };
+        let display_len = display_text.len();
 
         let run = TextRun {
-            len: display_text.len(),
+            len: display_len,
             font: style.font(),
             color: text_color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+        let runs = if masked {
+            // Marked (IME) ranges index into the real content, not the
+            // bullet display text; skip the underline split while masked.
+            vec![run]
+        } else if let Some(marked_range) = input.marked_range.as_ref() {
             vec![
                 TextRun { len: marked_range.start, ..run.clone() },
                 TextRun {
@@ -611,7 +635,7 @@ impl Element for TextElement {
                     }),
                     ..run.clone()
                 },
-                TextRun { len: display_text.len() - marked_range.end, ..run },
+                TextRun { len: display_len - marked_range.end, ..run },
             ]
             .into_iter()
             .filter(|run| run.len > 0)
@@ -625,7 +649,14 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        let map_idx = |byte_idx: usize| -> usize {
+            if masked {
+                content[..byte_idx.min(content.len())].chars().count() * BULLET.len()
+            } else {
+                byte_idx
+            }
+        };
+        let cursor_pos = line.x_for_index(map_idx(cursor).min(display_len));
         let scroll_offset = adjust_scroll(input.scroll_offset, cursor_pos, bounds.size.width);
         let (selection, cursor) = if selected_range.is_empty() {
             (
@@ -643,11 +674,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start) - scroll_offset,
+                            bounds.left() + line.x_for_index(map_idx(selected_range.start).min(display_len)) - scroll_offset,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end) - scroll_offset,
+                            bounds.left() + line.x_for_index(map_idx(selected_range.end).min(display_len)) - scroll_offset,
                             bounds.bottom(),
                         ),
                     ),

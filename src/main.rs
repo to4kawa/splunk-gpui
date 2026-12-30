@@ -694,12 +694,16 @@ impl SplunkFront {
             TextInput::new(cx, "MCP URL", &env_cfg.url)
         });
         let set_mcp_auth = cx.new(|cx| {
-            TextInput::new(cx, "Bearer トークン", env_cfg.authorization.as_deref().unwrap_or(""))
+            let mut input = TextInput::new(cx, "Bearer トークン", env_cfg.authorization.as_deref().unwrap_or(""));
+            input.set_masked(true, cx);
+            input
         });
         let set_model = cx.new(|cx| TextInput::new(cx, "model", &crate::llm::default_model()));
         let set_api_base = cx.new(|cx| TextInput::new(cx, "https://api.openai.com/v1", &crate::llm::default_api_base()));
         let set_api_key = cx.new(|cx| {
-            TextInput::new(cx, "APIキー", &std::env::var("SPLUNK_GPUI_API_KEY").unwrap_or_default())
+            let mut input = TextInput::new(cx, "APIキー", &std::env::var("SPLUNK_GPUI_API_KEY").unwrap_or_default());
+            input.set_masked(true, cx);
+            input
         });
         let logs = mock_logs();
         let table_columns = compute_table_columns(&logs);
@@ -2678,6 +2682,23 @@ mod tests {
         assert!(d7 < d4 && d7 > 90.0, "d7={d7}");
         let (label, _) = breath_phase(10.0);
         assert_eq!(label, "吸って…");
+    }
+
+    #[gpui::test]
+    async fn secret_fields_are_masked_but_keep_content(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        cx.run_until_parked();
+        window.update(cx, |view, _, cx| {
+            assert!(view.set_api_key.read(cx).is_masked());
+            assert!(view.set_mcp_auth.read(cx).is_masked());
+            assert!(!view.set_model.read(cx).is_masked());
+            view.set_api_key.update(cx, |i, cx| i.set_content("sk-secret-123".into(), cx));
+            view.settings_open = true;
+        }).unwrap();
+        // Rendering the open settings drawer exercises masked prepaint.
+        cx.run_until_parked();
+        let text = window.update(cx, |view, _, cx| view.set_api_key.read(cx).text()).unwrap();
+        assert_eq!(text, "sk-secret-123");
     }
 
     #[gpui::test]
