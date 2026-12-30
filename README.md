@@ -69,6 +69,49 @@ Settings UI values override the environment variables. A bare MCP token
 is sent as `Bearer <token>`; a value already starting with `Bearer ` is
 used as-is. Credentials never leave the app process and are never logged.
 
+## Security & privacy
+
+**What leaves the app, and where**
+
+- **MCP queries**: when you run a search, the SPL and time window are sent
+  to the MCP endpoint URL you configured, with your Bearer token in the
+  `Authorization` header. The app does not block plain `http://` URLs —
+  a token sent over `http://` is visible to anyone on the network path,
+  so use an HTTPS endpoint.
+- **NL → SPL generation** (only when you submit the natural-language field
+  *and* an API key is configured): your instruction text, the current SPL,
+  and a schema summary built from the most recently fetched results —
+  field names with their top values, up to ~30 fields / 2,400 characters —
+  are sent to the LLM API base URL you configured (default
+  `https://api.openai.com/v1`). Field values are log content (IP addresses,
+  paths, user-agent strings, …) and may be sensitive. Schema summaries are
+  built only from live fetched data; mock rows are never sent. If your logs
+  are sensitive, use a private or self-hosted LLM endpoint, or simply don't
+  use the NL field — SPL search and local Grep work without any LLM.
+  Note that schema values come from the logs themselves and can contain
+  attacker-controlled strings (paths, user-agents); they are included in
+  the prompt verbatim.
+
+**Credentials**
+
+API keys and tokens entered in the Settings drawer are kept in memory for
+the current session only. They are never written to disk, never logged,
+and never included in error messages. Environment-variable credentials
+(`SPLUNK_GPUI_MCP_TOKEN`, `SPLUNK_GPUI_API_KEY`) are likewise read into
+memory only. There is no OS credential-store integration.
+
+**Recommendations**
+
+- Use HTTPS for both the MCP endpoint and the LLM API base URL.
+- Give the MCP token the minimum permissions it needs — ideally a
+  read-only Splunk role that can run searches but cannot modify indexes,
+  saved searches, or KV stores. Generated SPL is checked statically
+  before execution (it rejects `@earliest`/`@latest` syntax and all-time
+  aggregations without `| head`), but that check is not a security
+  boundary; server-side permissions are.
+- The SPL that actually ran is shown in the SPL bar, so you can inspect
+  exactly what was executed.
+
 ## License
 
 The code is released under the MIT License (see `LICENSE`). The break-screen
