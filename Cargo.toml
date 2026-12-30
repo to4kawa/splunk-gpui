@@ -1,0 +1,17 @@
+[package]
+name = "splunk-gpui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = "0.3"
+serde_json = "1"
+ureq = { version = "=3.6.0", default-features = false, features = ["native-tls"] }
+unicode-segmentation = "1"
+regex = "1"
+rodio = { version = "0.20", features = ["symphonia"] }
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }

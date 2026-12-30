@@ -1,0 +1,544 @@
+//! Minimal Splunk MCP client (streamable HTTP, JSON-RPC).
+//!
+//! Connection is configured explicitly: env vars
+//! `SPLUNK_GPUI_MCP_URL` / `SPLUNK_GPUI_MCP_TOKEN` (Bearer) as the base,
+//! with the settings UI overrides applied on top. initialize +
+//! notifications/initialized, then tools/call.
+//! Credentials never leave this module (never logged or returned).
+
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+const USER_AGENT: &str = "splunk-gpui/0.1.0";
+const PROTOCOL_VERSION: &str = "2025-03-26";
+const HTTP_TIMEOUT_SECS: u64 = 180;
+
+#[derive(Clone, Default)]
+pub struct Config {
+    pub url: String,
+    /// Full Authorization header value (e.g. `Bearer <token>`), if any.
+    pub authorization: Option<String>,
+}
+
+/// Session-scoped MCP connection overrides (e.g. from the settings UI).
+/// `None`/empty fields fall back to the environment variables.
+#[derive(Clone, Default)]
+pub struct McpOverrides {
+    pub url: Option<String>,
+    pub authorization: Option<String>,
+}
+
+/// Base config from environment variables (`SPLUNK_GPUI_MCP_URL`,
+/// `SPLUNK_GPUI_MCP_TOKEN`). A bare token is sent as `Bearer <token>`.
+pub fn env_config() -> Config {
+    let url = std::env::var("SPLUNK_GPUI_MCP_URL").unwrap_or_default();
+    let authorization = std::env::var("SPLUNK_GPUI_MCP_TOKEN").ok()
+        .map(|t| normalize_authorization(&t))
+        .filter(|s| !s.is_empty());
+    Config { url, authorization }
+}
+
+fn normalize_authorization(v: &str) -> String {
+    let t = v.trim();
+    if t.is_empty() || (t.len() > 7 && t[..7].eq_ignore_ascii_case("Bearer ")) {
+        t.to_string()
+    } else {
+        format!("Bearer {t}")
+    }
+}
+
+/// Effective MCP config: environment base with session overrides on top.
+pub fn load_config_with(ov: &McpOverrides) -> Result<Config, String> {
+    let mut cfg = env_config();
+    if let Some(u) = &ov.url {
+        if !u.trim().is_empty() {
+            cfg.url = u.trim().to_string();
+        }
+    }
+    if let Some(a) = &ov.authorization {
+        let v = normalize_authorization(a);
+        if !v.is_empty() {
+            cfg.authorization = Some(v);
+        }
+    }
+    if cfg.url.is_empty() {
+        return Err("MCP URL未設定（設定画面か環境変数 SPLUNK_GPUI_MCP_URL で指定してください）".into());
+    }
+    Ok(cfg)
+}
+
+pub(crate) fn build_agent() -> ureq::Agent {
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls_config)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    cfg: Config,
+    session_id: Option<String>,
+    next_id: i64,
+    initialized: bool,
+}
+
+impl Client {
+    pub fn new() -> Result<Self, String> {
+        Self::with_overrides(&McpOverrides::default())
+    }
+
+    pub fn with_overrides(ov: &McpOverrides) -> Result<Self, String> {
+        Ok(Self::from_config(load_config_with(ov)?))
+    }
+
+    pub fn from_config(cfg: Config) -> Self {
+        Self {
+            agent: build_agent(),
+            cfg,
+            session_id: None,
+            next_id: 1,
+            initialized: false,
+        }
+    }
+
+    fn post(&mut self, payload: &Value, allow_empty: bool) -> Result<Option<Value>, String> {
+        // One retry for transient transport / empty-body failures
+        // (all our tools/call queries are read-only).
+        match self.post_once(payload, allow_empty) {
+            Ok(v) => Ok(v),
+            Err(_) => self.post_once(payload, allow_empty),
+        }
+    }
+
+    fn post_once(&mut self, payload: &Value, allow_empty: bool) -> Result<Option<Value>, String> {
+        let body = payload.to_string();
+        let mut req = self.agent.post(&self.cfg.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("User-Agent", USER_AGENT);
+        if let Some(auth) = &self.cfg.authorization {
+            req = req.header("Authorization", auth.as_str());
+        }
+        if let Some(sid) = &self.session_id {
+            req = req.header("Mcp-Session-Id", sid.as_str());
+        }
+        let mut resp = req.send(body.as_str())
+            .map_err(|e| format!("MCP endpoint unreachable: {e}"))?;
+        if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            self.session_id = Some(sid.to_string());
+        }
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string()
+            .map_err(|e| format!("MCP応答の読み取り失敗 (HTTP {status}): {e}"))?;
+        if !(200..300).contains(&status) {
+            let short: String = text.chars().take(200).collect();
+            return Err(format!("MCP HTTP {status}: {short}"));
+        }
+        if text.trim().is_empty() {
+            return if allow_empty {
+                Ok(None)
+            } else {
+                Err(format!("empty MCP response body (HTTP {status})"))
+            };
+        }
+        parse_rpc_body(&text)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let msg = self.post(&payload, false)?.ok_or("empty MCP response")?;
+        if let Some(err) = msg.get("error") {
+            let code = err.get("code").cloned().unwrap_or(Value::Null);
+            let message = err.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+            return Err(format!("MCP error {code}: {message}"));
+        }
+        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn notify(&mut self, method: &str) -> Result<(), String> {
+        let payload = json!({"jsonrpc": "2.0", "method": method});
+        self.post(&payload, true)?;
+        Ok(())
+    }
+
+    pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
+        let result = self.request("tools/call", json!({"name": name, "arguments": arguments}))?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            let text = extract_text(&result);
+            return Err(format!("tool {name} failed: {}", truncate(&text, 200)));
+        }
+        Ok(extract_tool_value(&result))
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn extract_text(result: &Value) -> String {
+    let mut out = String::new();
+    if let Some(content) = result.get("content").and_then(Value::as_array) {
+        for item in content {
+            if item.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_tool_value(result: &Value) -> Value {
+    if let Some(sc) = result.get("structuredContent") {
+        return sc.clone();
+    }
+    let text = extract_text(result);
+    serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
+}
+
+/// Parse a JSON-RPC response body: plain JSON or SSE (`data:` lines, last wins).
+fn parse_rpc_body(text: &str) -> Result<Option<Value>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        return Ok(Some(v));
+    }
+    let mut last = None;
+    for line in text.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                last = Some(v);
+            }
+        }
+    }
+    Ok(last)
+}
+
+#[derive(Debug)]
+pub struct Outcome {
+    /// Parsed content of the events query: `{results: [...], total_rows, truncated, ...}`.
+    pub events: Value,
+    /// fieldsummary rows: `{field, count, distinct_count, values}`.
+    pub fields: Vec<Value>,
+    /// timechart counts (`| timechart span=5m count`).
+    pub timeline: Vec<u32>,
+}
+
+/// Base search portion of an SPL: everything before the first `|`,
+/// normalized to start with `search`. (Naive split: pipes inside
+/// subsearches or quoted strings are not handled.)
+pub fn base_search(spl: &str) -> String {
+    let s = spl.trim();
+    let base = match s.find('|') {
+        Some(i) => s[..i].trim(),
+        None => s,
+    };
+    if base.starts_with("search ") || base == "search" {
+        base.to_string()
+    } else if base.is_empty() {
+        "search index=*".to_string()
+    } else {
+        format!("search {base}")
+    }
+}
+
+/// Remove `earliest=` / `latest=` / `@earliest=` / `@latest=` tokens
+/// (whitespace-separated; quoted values containing spaces are not handled).
+fn strip_time_terms(s: &str) -> String {
+    s.split_whitespace()
+        .filter(|t| {
+            !t.starts_with("earliest=")
+                && !t.starts_with("latest=")
+                && !t.starts_with("@earliest=")
+                && !t.starts_with("@latest=")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn rows_of(v: &Value) -> Vec<Value> {
+    v.get("results").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn count_as_u32(v: &Value) -> u32 {
+    match v {
+        Value::Number(n) => n.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+        Value::String(s) => s.trim().parse::<u64>().map(|n| n.min(u32::MAX as u64) as u32).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+const MAX_EVENTS: usize = 50_000;
+const PAGE_ROWS: u64 = 2_000;
+
+fn find_sid(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(s) = map.get("sid").and_then(Value::as_str) {
+                return Some(s.to_string());
+            }
+            map.values().find_map(find_sid)
+        }
+        Value::Array(items) => items.iter().find_map(find_sid),
+        _ => None,
+    }
+}
+
+fn is_running(page: &Value) -> bool {
+    if let Some(status) = page.get("status").and_then(Value::as_str) {
+        if status.to_ascii_lowercase().contains("run") {
+            return true;
+        }
+    }
+    let empty = page.get("results").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true);
+    empty && page.get("total_rows").is_none() && page.get("approx_total").is_none()
+}
+
+/// Fetch events via an async job (submit_query) and page through the
+/// stored results. Submit-first avoids the synchronous run_query path,
+/// which materializes up to the server row cap (50k) before applying
+/// our row_limit, wasting server time and transfer on large results.
+fn fetch_events(client: &mut Client, spl: &str, earliest: &str, latest: &str) -> Result<Value, String> {
+    let sub = client.call_tool("splunk_submit_query", json!({
+        "query": spl,
+        "earliest_time": earliest,
+        "latest_time": latest,
+        "adhoc_search_level": "fast",
+    }))?;
+    let sid = find_sid(&sub).ok_or("submit_query returned no sid")?;
+    let mut rows: Vec<Value> = Vec::new();
+    let mut offset: u64 = 0;
+    let mut truncated_more: bool;
+    let mut polls = 0;
+    'pages: loop {
+        let page = client.call_tool("splunk_get_query_results", json!({
+            "sid": sid, "offset": offset, "row_limit": PAGE_ROWS,
+        }))?;
+        if is_running(&page) {
+            polls += 1;
+            if polls > 120 {
+                let _ = client.call_tool("splunk_cancel_query", json!({"sid": sid}));
+                return Err("search timeout while paging results".into());
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            continue 'pages;
+        }
+        let page_rows = rows_of(&page);
+        let page_truncated = page.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        rows.extend(page_rows);
+        truncated_more = page_truncated;
+        if !page_truncated || rows.len() >= MAX_EVENTS {
+            break;
+        }
+        offset += PAGE_ROWS;
+    }
+    let _ = client.call_tool("splunk_cancel_query", json!({"sid": sid}));
+    rows.truncate(MAX_EVENTS);
+    Ok(json!({
+        "results": rows,
+        "truncated": truncated_more,
+        "total_rows": rows.len(),
+    }))
+}
+
+/// Run the three queries (events / fields summary / timeline)
+/// against Splunk MCP. Blocking; call from a background thread.
+/// One-shot run with explicit MCP connection overrides (fresh session).
+pub fn run_all_with_config(
+    ov: &McpOverrides,
+    spl: &str,
+    earliest: &str,
+    latest: &str,
+    span: &str,
+) -> Result<Outcome, String> {
+    let client = Client::with_overrides(ov)?;
+    run_all_with(Some(client), spl, earliest, latest, span).1
+}
+
+/// Like `run_all`, but reuses a previously initialized session when given
+/// one (saving the initialize handshake per run). The client is returned
+/// only on success, so a failed run never poisons the next one.
+pub fn run_all_with(
+    client: Option<Client>,
+    spl: &str,
+    earliest: &str,
+    latest: &str,
+    span: &str,
+) -> (Option<Client>, Result<Outcome, String>) {
+    let mut client = match client {
+        Some(c) => c,
+        None => match Client::new() {
+            Ok(c) => c,
+            Err(e) => return (None, Err(e)),
+        },
+    };
+    match run_all_inner(&mut client, spl, earliest, latest, span) {
+        Ok(o) => (Some(client), Ok(o)),
+        Err(e) => (None, Err(e)),
+    }
+}
+
+fn ensure_initialized(client: &mut Client) -> Result<(), String> {
+    if !client.initialized {
+        client.request("initialize", json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "splunk-gpui", "version": "0.1.0"},
+        }))?;
+        client.notify("notifications/initialized")?;
+        client.initialized = true;
+    }
+    Ok(())
+}
+
+fn run_all_inner(client: &mut Client, spl: &str, earliest: &str, latest: &str, span: &str) -> Result<Outcome, String> {
+    ensure_initialized(client)?;
+
+    let args = |query: &str, row_limit: u64| {
+        json!({
+            "query": query,
+            "earliest_time": earliest,
+            "latest_time": latest,
+            "adhoc_search_level": "fast",
+            "row_limit": row_limit,
+        })
+    };
+
+    // For the derived queries, drop any earliest=/latest= terms baked into
+    // the user's SPL so the MCP time-window arguments bound the scan
+    // (an all-time timechart/fieldsummary over a huge index is expensive).
+    let base = strip_time_terms(&base_search(spl));
+    let fields_query = format!("{base} | head 10000 | fieldsummary maxvals=10");
+    let timeline_query = format!("{base} | timechart span={span} count");
+
+    // Fields/timeline run on their own short-lived clients (same config)
+    // in parallel with the events fetch (which reuses the caller's
+    // session), so per-call overheads overlap instead of stacking.
+    let base_cfg = client.cfg.clone();
+    let (events_res, fields_res, timeline_res) = std::thread::scope(|scope| {
+        let cfg_f = base_cfg.clone();
+        let h_fields = scope.spawn(move || -> Result<Value, String> {
+            let mut c = Client::from_config(cfg_f);
+            ensure_initialized(&mut c)?;
+            c.call_tool("splunk_run_query", args(&fields_query, 10_000))
+        });
+        let cfg_t = base_cfg.clone();
+        let h_timeline = scope.spawn(move || -> Result<Value, String> {
+            let mut c = Client::from_config(cfg_t);
+            ensure_initialized(&mut c)?;
+            c.call_tool("splunk_run_query", args(&timeline_query, 2_000))
+        });
+        let events = fetch_events(client, spl, earliest, latest);
+        let fields = h_fields.join().unwrap_or_else(|_| Err("fields query thread panicked".into()));
+        let timeline = h_timeline.join().unwrap_or_else(|_| Err("timeline query thread panicked".into()));
+        (events, fields, timeline)
+    });
+    let events = events_res?;
+    let fields = fields_res?;
+    let timeline_resp = timeline_res?;
+    let timeline = rows_of(&timeline_resp).iter()
+        .map(|r| count_as_u32(&r["count"]))
+        .collect();
+    Ok(Outcome {
+        events,
+        fields: rows_of(&fields),
+        timeline,
+    })
+}
+
+/// Helper for adapters: string field of a row object.
+pub fn row_str<'a>(row: &'a Map<String, Value>, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = row.get(*k).and_then(Value::as_str) {
+            return s;
+        }
+    }
+    ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn find_sid_top_level_and_nested() {
+        assert_eq!(find_sid(&json!({"sid": "123.45"})).as_deref(), Some("123.45"));
+        assert_eq!(
+            find_sid(&json!({"results": [{"sid": "9.9"}]})).as_deref(),
+            Some("9.9")
+        );
+        assert_eq!(find_sid(&json!({"results": []})), None);
+    }
+
+    #[test]
+    fn is_running_detection() {
+        assert!(is_running(&json!({"status": "Running"})));
+        assert!(is_running(&json!({"status": "running", "results": []})));
+        assert!(!is_running(&json!({"results": [], "total_rows": 0})));
+        assert!(!is_running(&json!({"results": [{"_raw": "x"}], "truncated": false, "total_rows": 1})));
+    }
+
+    #[test]
+    fn base_search_shapes() {
+        assert_eq!(base_search("index=main | stats count"), "search index=main");
+        assert_eq!(base_search("search index=x | top 5 y"), "search index=x");
+        assert_eq!(base_search("index=_internal"), "search index=_internal");
+        assert_eq!(base_search(""), "search index=*");
+        assert_eq!(base_search("  search index=y  "), "search index=y");
+    }
+
+    #[test]
+    fn strip_time_terms_cases() {
+        assert_eq!(strip_time_terms("search index=_internal earliest=0 latest=now"), "search index=_internal");
+        assert_eq!(strip_time_terms("search index=x @earliest=0"), "search index=x");
+        assert_eq!(strip_time_terms("search index=main sourcetype=\"access_combined\""), "search index=main sourcetype=\"access_combined\"");
+        assert_eq!(strip_time_terms("search earliest=-1h"), "search");
+    }
+
+    #[test]
+    fn parse_rpc_body_plain_and_sse() {
+        let plain = parse_rpc_body(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#).unwrap();
+        assert_eq!(plain.unwrap()["result"]["ok"], json!(true));
+        let sse = "event: message\ndata: {\"id\":1,\"result\":{\"v\":1}}\n\ndata: {\"id\":1,\"result\":{\"v\":2}}\n";
+        let parsed = parse_rpc_body(sse).unwrap().unwrap();
+        assert_eq!(parsed["result"]["v"], json!(2));
+        assert_eq!(parse_rpc_body("  ").unwrap(), None);
+    }
+
+    #[test]
+    fn extract_tool_value_text_and_structured() {
+        let text_result = json!({
+            "content": [{"type": "text", "text": "{\"results\":[{\"a\":1}],\"total_rows\":1}"}]
+        });
+        let v = extract_tool_value(&text_result);
+        assert_eq!(v["total_rows"], json!(1));
+        assert_eq!(v["results"][0]["a"], json!(1));
+
+        let structured = json!({
+            "structuredContent": {"sid": "1.2"},
+            "content": [{"type": "text", "text": "ignored"}],
+        });
+        assert_eq!(extract_tool_value(&structured)["sid"], json!("1.2"));
+    }
+
+    #[test]
+    fn normalize_authorization_cases() {
+        assert_eq!(normalize_authorization("tok123"), "Bearer tok123");
+        assert_eq!(normalize_authorization("Bearer tok123"), "Bearer tok123");
+        assert_eq!(normalize_authorization("bearer tok123"), "bearer tok123");
+        assert_eq!(normalize_authorization("  tok123  "), "Bearer tok123");
+        assert_eq!(normalize_authorization(""), "");
+    }
+}
