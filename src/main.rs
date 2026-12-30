@@ -612,6 +612,7 @@ struct SplunkFront {
     table_columns: Vec<String>,
     hidden_columns: std::collections::HashSet<String>,
     mcp_client: Option<crate::mcp::Client>,
+    job_sid: crate::mcp::SidSlot,
     list_scroll: gpui::UniformListScrollHandle,
     snap_gen: usize,
     run_id: usize,
@@ -701,6 +702,7 @@ impl SplunkFront {
             grep_regex: false,
             grep_active: None,
             mcp_client: None,
+            job_sid: Default::default(),
             list_scroll: gpui::UniformListScrollHandle::new(),
             snap_gen: 0,
             run_id: 0,
@@ -775,10 +777,11 @@ impl SplunkFront {
                 }
             },
         };
+        let sid_slot = self.job_sid.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (client, outcome) = cx.background_executor()
-                .spawn(async move { crate::mcp::run_all_with(client, &spl, preset.earliest, "now", preset.span) })
+                .spawn(async move { crate::mcp::run_all_with(client, &spl, preset.earliest, "now", preset.span, &sid_slot) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.run_id == rid {
@@ -934,7 +937,14 @@ impl SplunkFront {
             return;
         }
         // Invalidate the in-flight run: its result is dropped on arrival.
-        // (The background MCP/LLM work itself cannot be aborted mid-request.)
+        // Also ask the server to cancel the events job (best-effort,
+        // background thread); the HTTP request itself cannot be aborted.
+        if let Ok(mut g) = self.job_sid.lock() {
+            if let Some(sid) = g.take() {
+                let ov = self.cfg_mcp.clone();
+                std::thread::spawn(move || crate::mcp::cancel_query(&ov, &sid));
+            }
+        }
         self.run_id += 1;
         self.loading = false;
         self.run_started = None;
@@ -2015,7 +2025,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Splunk GPUI Front — mock skeleton".into()),
+                    title: Some("splunk-gpui — Splunk MCP front-end".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

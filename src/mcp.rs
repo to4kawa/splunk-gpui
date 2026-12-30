@@ -38,6 +38,25 @@ pub fn env_config() -> Config {
     Config { url, authorization }
 }
 
+/// True when the URL is plain http:// to a non-loopback host. Such URLs
+/// would send Bearer tokens / API keys unencrypted, so callers reject them
+/// (http://localhost and 127.0.0.1 stay allowed for local dev servers).
+pub fn plain_http_blocked(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = match lower.strip_prefix("http://") {
+        Some(r) => r,
+        None => return false,
+    };
+    let hostport = rest.split('/').next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let host: &str = if let Some(stripped) = hostport.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or(stripped)
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    !matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 fn normalize_authorization(v: &str) -> String {
     let t = v.trim();
     if t.is_empty() || (t.len() > 7 && t[..7].eq_ignore_ascii_case("Bearer ")) {
@@ -63,6 +82,9 @@ pub fn load_config_with(ov: &McpOverrides) -> Result<Config, String> {
     }
     if cfg.url.is_empty() {
         return Err("MCP URL未設定（設定画面か環境変数 SPLUNK_GPUI_MCP_URL で指定してください）".into());
+    }
+    if plain_http_blocked(&cfg.url) {
+        return Err("MCP URLはHTTPSを推奨します（平文HTTPはlocalhostのみ許可。トークンが暗号化されずに送られます）".into());
     }
     Ok(cfg)
 }
@@ -109,11 +131,13 @@ impl Client {
     }
 
     fn post(&mut self, payload: &Value, allow_empty: bool) -> Result<Option<Value>, String> {
-        // One retry for transient transport / empty-body failures
-        // (all our tools/call queries are read-only).
+        // One retry, transient failures only (transport errors, empty
+        // bodies, HTTP 429/5xx). Auth/client errors (401/403/4xx) fail
+        // immediately instead of being resent.
         match self.post_once(payload, allow_empty) {
             Ok(v) => Ok(v),
-            Err(_) => self.post_once(payload, allow_empty),
+            Err(e) if is_transient_error(&e) => self.post_once(payload, allow_empty),
+            Err(e) => Err(e),
         }
     }
 
@@ -180,6 +204,13 @@ impl Client {
     }
 }
 
+fn is_transient_error(e: &str) -> bool {
+    e.contains("unreachable")
+        || e.contains("empty MCP response")
+        || e.contains("HTTP 429")
+        || e.contains("HTTP 5")
+}
+
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -235,15 +266,42 @@ pub struct Outcome {
     pub timeline: Vec<u32>,
 }
 
-/// Base search portion of an SPL: everything before the first `|`,
-/// normalized to start with `search`. (Naive split: pipes inside
-/// subsearches or quoted strings are not handled.)
+/// Base search portion of an SPL: everything before the first top-level
+/// `|` (outside quotes and `[...]` subsearches), normalized to start with
+/// `search`. Returns an empty string for pipe-leading SPL (e.g.
+/// `| inputlookup …`), which has no base search — callers must not fall
+/// back to `search index=*` for those, or derived queries would scan
+/// every index by accident.
 pub fn base_search(spl: &str) -> String {
     let s = spl.trim();
-    let base = match s.find('|') {
-        Some(i) => s[..i].trim(),
-        None => s,
-    };
+    if s.is_empty() {
+        return "search index=*".to_string();
+    }
+    if s.starts_with('|') {
+        return String::new();
+    }
+    let mut depth: i32 = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut split_at = s.len();
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '[' if !in_quotes => depth += 1,
+            ']' if !in_quotes => depth -= 1,
+            '|' if !in_quotes && depth == 0 => {
+                split_at = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let base = s[..split_at].trim();
     if base.starts_with("search ") || base == "search" {
         base.to_string()
     } else if base.is_empty() {
@@ -297,7 +355,11 @@ fn find_sid(v: &Value) -> Option<String> {
 
 fn is_running(page: &Value) -> bool {
     if let Some(status) = page.get("status").and_then(Value::as_str) {
-        if status.to_ascii_lowercase().contains("run") {
+        let s = status.to_ascii_lowercase();
+        if s.contains("done") || s.contains("complete") || s.contains("final") {
+            return false;
+        }
+        if s.contains("run") {
             return true;
         }
     }
@@ -305,11 +367,39 @@ fn is_running(page: &Value) -> bool {
     empty && page.get("total_rows").is_none() && page.get("approx_total").is_none()
 }
 
+/// Shared slot holding the sid of the currently running events job, so a
+/// UI cancel can ask the server to stop it. Set on submit, cleared when
+/// the fetch finishes (success, timeout, or error paths that own a sid).
+pub type SidSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+fn sid_slot_set(slot: &SidSlot, sid: &str) {
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(sid.to_string());
+    }
+}
+
+fn sid_slot_clear(slot: &SidSlot) {
+    if let Ok(mut g) = slot.lock() {
+        *g = None;
+    }
+}
+
+/// Ask the server to cancel a job by sid (best-effort, fresh session).
+pub fn cancel_query(ov: &McpOverrides, sid: &str) {
+    let mut client = match Client::with_overrides(ov) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    if ensure_initialized(&mut client).is_ok() {
+        let _ = client.call_tool("splunk_cancel_query", json!({"sid": sid}));
+    }
+}
+
 /// Fetch events via an async job (submit_query) and page through the
 /// stored results. Submit-first avoids the synchronous run_query path,
 /// which materializes up to the server row cap (50k) before applying
 /// our row_limit, wasting server time and transfer on large results.
-fn fetch_events(client: &mut Client, spl: &str, earliest: &str, latest: &str) -> Result<Value, String> {
+fn fetch_events(client: &mut Client, spl: &str, earliest: &str, latest: &str, sid_slot: &SidSlot) -> Result<Value, String> {
     let sub = client.call_tool("splunk_submit_query", json!({
         "query": spl,
         "earliest_time": earliest,
@@ -317,6 +407,7 @@ fn fetch_events(client: &mut Client, spl: &str, earliest: &str, latest: &str) ->
         "adhoc_search_level": "fast",
     }))?;
     let sid = find_sid(&sub).ok_or("submit_query returned no sid")?;
+    sid_slot_set(sid_slot, &sid);
     let mut rows: Vec<Value> = Vec::new();
     let mut offset: u64 = 0;
     let mut truncated_more: bool;
@@ -329,6 +420,7 @@ fn fetch_events(client: &mut Client, spl: &str, earliest: &str, latest: &str) ->
             polls += 1;
             if polls > 120 {
                 let _ = client.call_tool("splunk_cancel_query", json!({"sid": sid}));
+                sid_slot_clear(sid_slot);
                 return Err("search timeout while paging results".into());
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -344,6 +436,7 @@ fn fetch_events(client: &mut Client, spl: &str, earliest: &str, latest: &str) ->
         offset += PAGE_ROWS;
     }
     let _ = client.call_tool("splunk_cancel_query", json!({"sid": sid}));
+    sid_slot_clear(sid_slot);
     rows.truncate(MAX_EVENTS);
     Ok(json!({
         "results": rows,
@@ -363,7 +456,8 @@ pub fn run_all_with_config(
     span: &str,
 ) -> Result<Outcome, String> {
     let client = Client::with_overrides(ov)?;
-    run_all_with(Some(client), spl, earliest, latest, span).1
+    let slot: SidSlot = Default::default();
+    run_all_with(Some(client), spl, earliest, latest, span, &slot).1
 }
 
 /// Like `run_all`, but reuses a previously initialized session when given
@@ -375,6 +469,7 @@ pub fn run_all_with(
     earliest: &str,
     latest: &str,
     span: &str,
+    sid_slot: &SidSlot,
 ) -> (Option<Client>, Result<Outcome, String>) {
     let mut client = match client {
         Some(c) => c,
@@ -383,7 +478,7 @@ pub fn run_all_with(
             Err(e) => return (None, Err(e)),
         },
     };
-    match run_all_inner(&mut client, spl, earliest, latest, span) {
+    match run_all_inner(&mut client, spl, earliest, latest, span, sid_slot) {
         Ok(o) => (Some(client), Ok(o)),
         Err(e) => (None, Err(e)),
     }
@@ -402,7 +497,7 @@ fn ensure_initialized(client: &mut Client) -> Result<(), String> {
     Ok(())
 }
 
-fn run_all_inner(client: &mut Client, spl: &str, earliest: &str, latest: &str, span: &str) -> Result<Outcome, String> {
+fn run_all_inner(client: &mut Client, spl: &str, earliest: &str, latest: &str, span: &str, sid_slot: &SidSlot) -> Result<Outcome, String> {
     ensure_initialized(client)?;
 
     let args = |query: &str, row_limit: u64| {
@@ -425,8 +520,13 @@ fn run_all_inner(client: &mut Client, spl: &str, earliest: &str, latest: &str, s
     // Fields/timeline run on their own short-lived clients (same config)
     // in parallel with the events fetch (which reuses the caller's
     // session), so per-call overheads overlap instead of stacking.
+    // A pipe-leading SPL has no base search: skip the derived queries
+    // instead of scanning index=* by accident.
     let base_cfg = client.cfg.clone();
-    let (events_res, fields_res, timeline_res) = std::thread::scope(|scope| {
+    let (events_res, fields_res, timeline_res) = if base.is_empty() {
+        let events = fetch_events(client, spl, earliest, latest, sid_slot);
+        (events, Ok(Value::Null), Ok(Value::Null))
+    } else { std::thread::scope(|scope| {
         let cfg_f = base_cfg.clone();
         let h_fields = scope.spawn(move || -> Result<Value, String> {
             let mut c = Client::from_config(cfg_f);
@@ -439,14 +539,16 @@ fn run_all_inner(client: &mut Client, spl: &str, earliest: &str, latest: &str, s
             ensure_initialized(&mut c)?;
             c.call_tool("splunk_run_query", args(&timeline_query, 2_000))
         });
-        let events = fetch_events(client, spl, earliest, latest);
+        let events = fetch_events(client, spl, earliest, latest, sid_slot);
         let fields = h_fields.join().unwrap_or_else(|_| Err("fields query thread panicked".into()));
         let timeline = h_timeline.join().unwrap_or_else(|_| Err("timeline query thread panicked".into()));
         (events, fields, timeline)
-    });
+    }) };
     let events = events_res?;
-    let fields = fields_res?;
-    let timeline_resp = timeline_res?;
+    // Derived queries are auxiliary: their failure must not discard a
+    // successful events fetch.
+    let fields = fields_res.unwrap_or_default();
+    let timeline_resp = timeline_res.unwrap_or_default();
     let timeline = rows_of(&timeline_resp).iter()
         .map(|r| count_as_u32(&r["count"]))
         .collect();
@@ -488,6 +590,29 @@ mod tests {
         assert!(is_running(&json!({"status": "running", "results": []})));
         assert!(!is_running(&json!({"results": [], "total_rows": 0})));
         assert!(!is_running(&json!({"results": [{"_raw": "x"}], "truncated": false, "total_rows": 1})));
+        assert!(!is_running(&json!({"status": "Done", "results": []})));
+        assert!(!is_running(&json!({"status": "finalized", "results": []})));
+    }
+
+    #[test]
+    fn plain_http_blocked_cases() {
+        assert!(plain_http_blocked("http://mcp.example.com/mcp"));
+        assert!(plain_http_blocked("http://192.168.1.10:8765/mcp"));
+        assert!(!plain_http_blocked("https://mcp.example.com/mcp"));
+        assert!(!plain_http_blocked("http://localhost:8765/mcp"));
+        assert!(!plain_http_blocked("http://127.0.0.1:8765/mcp"));
+        assert!(!plain_http_blocked("http://[::1]:8765/mcp"));
+    }
+
+    #[test]
+    fn transient_error_classification() {
+        assert!(is_transient_error("MCP endpoint unreachable: timeout"));
+        assert!(is_transient_error("empty MCP response body (HTTP 200)"));
+        assert!(is_transient_error("MCP HTTP 502: bad gateway"));
+        assert!(is_transient_error("MCP HTTP 429: slow down"));
+        assert!(!is_transient_error("MCP HTTP 401: unauthorized"));
+        assert!(!is_transient_error("MCP HTTP 403: forbidden"));
+        assert!(!is_transient_error("MCP HTTP 400: bad request"));
     }
 
     #[test]
@@ -497,6 +622,15 @@ mod tests {
         assert_eq!(base_search("index=_internal"), "search index=_internal");
         assert_eq!(base_search(""), "search index=*");
         assert_eq!(base_search("  search index=y  "), "search index=y");
+        // Pipe-leading SPL has no base search (must not become index=*).
+        assert_eq!(base_search("| inputlookup users | head 5"), "");
+        assert_eq!(base_search("| makeresults"), "");
+        // Pipes inside quotes / subsearch brackets are not split points.
+        assert_eq!(base_search("search index=\"a|b\" | head 1"), "search index=\"a|b\"");
+        assert_eq!(
+            base_search("index=x [search index=y | head 1] | stats count"),
+            "search index=x [search index=y | head 1]"
+        );
     }
 
     #[test]

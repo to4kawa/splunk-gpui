@@ -125,6 +125,9 @@ fn build_user_prompt(
 fn generate_spl(user_text: &str, current_spl: &str, feedback: Option<&str>, cfg: &LlmConfig, schema_context: &str) -> Result<String, String> {
     let secret = cfg.api_key.clone().filter(|s| !s.trim().is_empty())
         .ok_or("APIキー未設定 (設定画面か環境変数 SPLUNK_GPUI_API_KEY)")?;
+    if crate::mcp::plain_http_blocked(&cfg.base) {
+        return Err("LLM APIベースURLはHTTPSを推奨します（平文HTTPはlocalhostのみ許可）".into());
+    }
     let system = "あなたはSplunk SPLの専門家です。ユーザの指示を満たすSPLクエリを1つだけ出力してください。説明文・コードフェンス・前置きは一切書かず、SPLのみを出力してください。検索は index=... の形式で始めてください。";
     let user = build_user_prompt(user_text, current_spl, feedback, schema_context);
     let (url, headers, body) = build_request(cfg, &secret, system, &user);
@@ -151,11 +154,36 @@ fn generate_spl(user_text: &str, current_spl: &str, feedback: Option<&str>, cfg:
     Ok(spl)
 }
 
+/// Write / exfiltration commands that generated SPL must never use.
+/// (Manually typed SPL in the SPL bar is the user's own input and is not
+/// filtered; this list only gates LLM-generated queries.)
+const BLOCKED_COMMANDS: &[&str] = &[
+    "delete", "outputlookup", "outputcsv", "collect", "sendemail", "rest", "script",
+];
+
+fn blocked_command(spl: &str) -> Option<&'static str> {
+    // Naive segment split on '|': a segment whose first token is a blocked
+    // command. False positives need "| <blocked>" inside a quoted string,
+    // which the retry feedback can resolve.
+    for seg in spl.split('|') {
+        let word = seg.trim().split_whitespace().next().unwrap_or("");
+        if let Some(cmd) = BLOCKED_COMMANDS.iter().find(|c| **c == word) {
+            return Some(cmd);
+        }
+    }
+    None
+}
+
 /// Static checks on a generated SPL before execution. Returns a feedback
 /// message when the query should be regenerated instead of run.
 pub fn validate_spl(spl: &str) -> Option<String> {
     if spl.trim().is_empty() {
         return Some("SPLが空です".into());
+    }
+    if let Some(cmd) = blocked_command(spl) {
+        return Some(format!(
+            "書き込み・外部連携コマンド | {cmd} は許可されていません。読み取り専用の検索で書き直してください"
+        ));
     }
     if spl.contains("@earliest") || spl.contains("@latest") {
         return Some("SPL記法エラー: @earliest/@latest は使えません（earliest=/latest= の形で書いてください）".into());
@@ -335,6 +363,14 @@ mod tests {
         assert!(validate_spl("index=_internal earliest=0 | stats count by sourcetype | head 100").is_none());
         assert!(validate_spl("search index=main | stats count by host").is_none());
         assert!(validate_spl("index=_internal | head 10000").is_none());
+        // Write / exfiltration commands are rejected for generated SPL.
+        assert!(validate_spl("search index=main | delete _time<\"2020\"").is_some());
+        assert!(validate_spl("search index=main | outputlookup results").is_some());
+        assert!(validate_spl("search index=main | stats count | sendemail to=a@example.com").is_some());
+        assert!(validate_spl("| inputlookup users | outputcsv /tmp/x.csv").is_some());
+        assert!(validate_spl("search index=main | rest /services/search/jobs").is_some());
+        // …while lookups-as-search-input and ordinary pipes stay allowed.
+        assert!(validate_spl("search index=main | stats count by host | head 10").is_none());
     }
 
     #[test]
