@@ -70,10 +70,15 @@ or seeded from environment variables at startup:
 | LLM API key (NL→SPL) | `SPLUNK_GPUI_API_KEY` | — |
 | LLM API base URL | `SPLUNK_GPUI_API_BASE` | `https://api.openai.com/v1` |
 | LLM model | `SPLUNK_GPUI_MODEL` | `gpt-5-mini` |
+| Time zone offset (hours from UTC) | `SPLUNK_GPUI_TZ_OFFSET_HOURS` | `9` |
 
 Settings UI values override the environment variables. A bare MCP token
 is sent as `Bearer <token>`; a value already starting with `Bearer ` is
 used as-is. Credentials never leave the app process and are never logged.
+Non-credential settings (MCP URL, API base URL, model, time zone) are saved
+to a local `settings.json` (under your OS app-data directory; override the
+path with `SPLUNK_GPUI_SETTINGS_FILE`) and restored at startup. Bearer
+tokens and API keys are never saved to disk.
 
 ## Security & privacy
 
@@ -104,7 +109,9 @@ API keys and tokens entered in the Settings drawer are kept in memory for
 the current session only. They are never written to disk, never logged,
 and never included in error messages. Environment-variable credentials
 (`SPLUNK_GPUI_MCP_TOKEN`, `SPLUNK_GPUI_API_KEY`) are likewise read into
-memory only. There is no OS credential-store integration.
+memory only. There is no OS credential-store integration. The only thing
+written to disk is the non-credential `settings.json` described under
+Configuration; credentials are never persisted.
 
 **Recommendations**
 
@@ -215,10 +222,15 @@ cargo test
 | LLM APIキー（NL→SPL） | `SPLUNK_GPUI_API_KEY` | — |
 | LLM APIベースURL | `SPLUNK_GPUI_API_BASE` | `https://api.openai.com/v1` |
 | LLMモデル | `SPLUNK_GPUI_MODEL` | `gpt-5-mini` |
+| タイムゾーン時差（UTCからの時間） | `SPLUNK_GPUI_TZ_OFFSET_HOURS` | `9` |
 
 設定画面の値が環境変数より優先されます。ベアトークンは
 `Bearer <token>` として送信され、`Bearer ` で始まる値はそのまま使われます。
 資格情報がアプリの外に出ることはなく、ログにも記録されません。
+資格情報以外の設定（MCP URL、APIベースURL、モデル、タイムゾーン）は
+ローカルの `settings.json`（OSのアプリデータ配下。パスは
+`SPLUNK_GPUI_SETTINGS_FILE` で上書き可）に保存され、起動時に復元されます。
+BearerトークンとAPIキーがディスクに保存されることはありません。
 
 ### セキュリティとプライバシー
 
@@ -248,7 +260,9 @@ cargo test
 メモリ内にのみ保持されます。ディスクへの書き込みは一切行わず、
 ログにもエラー文にも含まれません。環境変数の資格情報
 （`SPLUNK_GPUI_MCP_TOKEN`、`SPLUNK_GPUI_API_KEY`）も同様にメモリに
-読み込むだけです。OSの資格情報ストア連携はありません。
+読み込むだけです。OSの資格情報ストア連携はありません。ディスクに
+書き込まれるのは「設定」節で述べた資格情報以外の `settings.json` のみで、
+資格情報が保存されることはありません。
 
 **推奨事項**
 

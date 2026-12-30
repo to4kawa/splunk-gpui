@@ -181,26 +181,89 @@ fn mock_field_groups() -> Vec<(&'static str, Vec<FieldInfo>)> {
     ]
 }
 
+/// Non-secret settings persisted between restarts (MCP URL, LLM base/model,
+/// time zone). Credentials are NEVER persisted: tokens and API keys live in
+/// memory only (settings drawer or env vars, per session).
+#[derive(Clone, Default)]
+struct PersistedSettings {
+    mcp_url: Option<String>,
+    api_base: Option<String>,
+    model: Option<String>,
+    tz_offset_hours: Option<i32>,
+}
+
+fn settings_file_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("SPLUNK_GPUI_SETTINGS_FILE") {
+        if !p.trim().is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return Some(std::path::PathBuf::from(appdata).join("splunk-gpui").join("settings.json"));
+        }
+    }
+    let home = std::env::var("USERPROFILE").ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))?;
+    Some(std::path::PathBuf::from(home).join(".config").join("splunk-gpui").join("settings.json"))
+}
+
+fn load_persisted_from(path: Option<&std::path::Path>) -> PersistedSettings {
+    let Some(path) = path else { return Default::default() };
+    let Ok(text) = std::fs::read_to_string(path) else { return Default::default() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Default::default() };
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+    };
+    PersistedSettings {
+        mcp_url: get("mcp_url"),
+        api_base: get("api_base"),
+        model: get("model"),
+        tz_offset_hours: v
+            .get("tz_offset_hours")
+            .and_then(|x| x.as_i64())
+            .map(|n| n.clamp(-12, 14) as i32),
+    }
+}
+
+fn save_persisted_to(path: Option<&std::path::Path>, s: &PersistedSettings) {
+    let Some(path) = path else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let v = serde_json::json!({
+        "mcp_url": s.mcp_url,
+        "api_base": s.api_base,
+        "model": s.model,
+        "tz_offset_hours": s.tz_offset_hours,
+    });
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
 fn fmt_clock(secs_of_day: i64) -> String {
     let s = secs_of_day.rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-/// Event time as JST clock (HH:MM:SS). ISO strings from MCP are UTC (`+00:00`).
-fn fmt_event_time(v: Option<&serde_json::Value>) -> String {
+/// Event time as a local clock (HH:MM:SS) shifted by `offset_hours` from
+/// UTC (default +9, JST). ISO strings from MCP are UTC (`+00:00`); date
+/// rollover is ignored (clock only).
+fn fmt_event_time(v: Option<&serde_json::Value>, offset_hours: i64) -> String {
     match v {
         Some(serde_json::Value::String(s)) if s.len() >= 19 => {
             let h: i64 = s[11..13].parse().unwrap_or(0);
             let m: i64 = s[14..16].parse().unwrap_or(0);
             let sec: i64 = s[17..19].parse().unwrap_or(0);
-            // Assume UTC offset in the string is +00:00 (as returned by the MCP);
-            // convert the clock to JST (+9h). Date rollover is ignored (clock only).
-            fmt_clock(h * 3600 + m * 60 + sec + 9 * 3600)
+            fmt_clock(h * 3600 + m * 60 + sec + offset_hours * 3600)
         }
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Number(n)) => {
             let epoch = n.as_f64().unwrap_or(0.0) as i64;
-            fmt_clock(epoch + 9 * 3600)
+            fmt_clock(epoch + offset_hours * 3600)
         }
         _ => String::new(),
     }
@@ -348,7 +411,7 @@ fn parse_chip(chip: &str) -> Option<(&str, &str, bool)> {
     Some((field, val, invert))
 }
 
-fn rows_to_logs(rows: &[serde_json::Value]) -> (Vec<LogRow>, LocalIndex) {
+fn rows_to_logs(rows: &[serde_json::Value], tz_offset_hours: i64) -> (Vec<LogRow>, LocalIndex) {
     let mut logs: Vec<LogRow> = Vec::new();
     let mut index: LocalIndex = Default::default();
     for row in rows {
@@ -369,7 +432,7 @@ fn rows_to_logs(rows: &[serde_json::Value]) -> (Vec<LogRow>, LocalIndex) {
                 .unwrap_or("")
                 .to_string()
         };
-        let mut time = fmt_event_time(obj.get("_time"));
+        let mut time = fmt_event_time(obj.get("_time"), tz_offset_hours);
         if time.is_empty() {
             // Aggregated rows (stats/timechart) may carry first_seen/last_seen instead.
             for k in ["first_seen", "last_seen"] {
@@ -384,7 +447,7 @@ fn rows_to_logs(rows: &[serde_json::Value]) -> (Vec<LogRow>, LocalIndex) {
         if time.is_empty() {
             if let Some(o) = &raw_obj {
                 if let Some(ts) = get_dotted(o, "ts") {
-                    time = fmt_event_time(Some(&serde_json::Value::String(ts.to_string())));
+                    time = fmt_event_time(Some(&serde_json::Value::String(ts.to_string())), tz_offset_hours);
                 }
             }
         }
@@ -667,6 +730,9 @@ struct SplunkFront {
     cfg_mcp: crate::mcp::McpOverrides,
     set_mcp_url: Entity<TextInput>,
     set_mcp_auth: Entity<TextInput>,
+    tz_offset_hours: i32,
+    set_tz: Entity<TextInput>,
+    persist_path: Option<std::path::PathBuf>,
 }
 
 impl Focusable for SplunkFront {
@@ -690,16 +756,31 @@ impl SplunkFront {
         };
         let spl_input = cx.new(|cx| TextInput::new(cx, "SPL", spl_initial));
         let env_cfg = crate::mcp::env_config();
+        let persist_path = settings_file_path();
+        let persisted = load_persisted_from(persist_path.as_deref());
+        let tz_initial: i32 = persisted
+            .tz_offset_hours
+            .or_else(|| {
+                std::env::var("SPLUNK_GPUI_TZ_OFFSET_HOURS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .map(|n| n.clamp(-12, 14))
+            })
+            .unwrap_or(9);
+        let mcp_url_initial = persisted.mcp_url.clone().unwrap_or_else(|| env_cfg.url.clone());
+        let model_initial = persisted.model.clone().unwrap_or_else(crate::llm::default_model);
+        let api_base_initial = persisted.api_base.clone().unwrap_or_else(crate::llm::default_api_base);
         let set_mcp_url = cx.new(|cx| {
-            TextInput::new(cx, "MCP URL", &env_cfg.url)
+            TextInput::new(cx, "MCP URL", &mcp_url_initial)
         });
         let set_mcp_auth = cx.new(|cx| {
             let mut input = TextInput::new(cx, "Bearer トークン", env_cfg.authorization.as_deref().unwrap_or(""));
             input.set_masked(true, cx);
             input
         });
-        let set_model = cx.new(|cx| TextInput::new(cx, "model", &crate::llm::default_model()));
-        let set_api_base = cx.new(|cx| TextInput::new(cx, "https://api.openai.com/v1", &crate::llm::default_api_base()));
+        let set_model = cx.new(|cx| TextInput::new(cx, "model", &model_initial));
+        let set_api_base = cx.new(|cx| TextInput::new(cx, "https://api.openai.com/v1", &api_base_initial));
+        let set_tz = cx.new(|cx| TextInput::new(cx, "9", &tz_initial.to_string()));
         let set_api_key = cx.new(|cx| {
             let mut input = TextInput::new(cx, "APIキー", &std::env::var("SPLUNK_GPUI_API_KEY").unwrap_or_default());
             input.set_masked(true, cx);
@@ -765,14 +846,20 @@ impl SplunkFront {
             settings_open: false,
             settings_scroll: ScrollHandle::default(),
             set_model,
-            cfg_model: None,
-            cfg_api_base: None,
+            cfg_model: persisted.model.clone(),
+            cfg_api_base: persisted.api_base.clone(),
             cfg_api_key: None,
             set_api_base,
             set_api_key,
-            cfg_mcp: crate::mcp::McpOverrides::default(),
+            cfg_mcp: crate::mcp::McpOverrides {
+                url: persisted.mcp_url.clone(),
+                authorization: None,
+            },
             set_mcp_url,
             set_mcp_auth,
+            tz_offset_hours: tz_initial,
+            set_tz,
+            persist_path,
         }
     }
 
@@ -862,7 +949,7 @@ impl SplunkFront {
                 let rows = o.events.get("results").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
                 let truncated = o.events.get("truncated").and_then(serde_json::Value::as_bool).unwrap_or(false);
                 let n = rows.len();
-                let (logs, index) = rows_to_logs(&rows);
+                let (logs, index) = rows_to_logs(&rows, self.tz_offset_hours as i64);
                 self.logs = logs;
                 self.index = index;
                 self.table_columns = compute_table_columns(&self.logs);
@@ -1332,10 +1419,23 @@ impl SplunkFront {
         };
         self.cfg_api_base = opt(&self.set_api_base);
         self.cfg_api_key = opt(&self.set_api_key);
+        if let Ok(n) = self.set_tz.read(cx).text().trim().parse::<i32>() {
+            self.tz_offset_hours = n.clamp(-12, 14);
+        }
+        // Persist non-secret settings only; credentials stay session-scoped.
+        save_persisted_to(
+            self.persist_path.as_deref(),
+            &PersistedSettings {
+                mcp_url: self.cfg_mcp.url.clone(),
+                api_base: self.cfg_api_base.clone(),
+                model: self.cfg_model.clone(),
+                tz_offset_hours: Some(self.tz_offset_hours),
+            },
+        );
         // Rebuild the MCP session with the new connection settings next run.
         self.mcp_client = None;
         self.settings_open = false;
-        self.status = "設定を保存しました (この起動中のみ)".into();
+        self.status = "設定を保存しました".into();
         cx.notify();
     }
 
@@ -1393,8 +1493,14 @@ impl SplunkFront {
                             .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
                             .child(self.set_mcp_auth.clone()),
                     )
+                    .child(div().text_xs().text_color(rgb(DIM)).child("タイムゾーン (UTCからの時差: 時間)"))
+                    .child(
+                        div().flex().items_center().rounded_md()
+                            .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
+                            .child(self.set_tz.clone()),
+                    )
                     .child(div().text_xs().text_color(rgb(DIM))
-                        .child("保存はこの起動中のみ有効です。MCP URL/トークンは環境変数 SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN でも指定できます（設定画面が優先）。LLMのAPIキーは環境変数 SPLUNK_GPUI_API_KEY、ベースURLとモデルは SPLUNK_GPUI_API_BASE / SPLUNK_GPUI_MODEL でも指定できます。"))
+                        .child("資格情報（トークン・APIキー）はこの起動中のみ有効で保存されません。MCP URL・APIベースURL・モデル・タイムゾーンは settings.json に保存され、次回起動時に読み込まれます。環境変数 SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN / SPLUNK_GPUI_API_KEY / SPLUNK_GPUI_API_BASE / SPLUNK_GPUI_MODEL / SPLUNK_GPUI_TZ_OFFSET_HOURS でも指定できます（起動時の初期値）。"))
                     .child(
                         div().id("settings-save").px(px(12.)).py(px(5.)).rounded_md().cursor_pointer()
                             .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER))
@@ -2375,19 +2481,21 @@ mod tests {
 
     #[test]
     fn fmt_event_time_iso_is_jst() {
-        assert_eq!(fmt_event_time(Some(&json!("2026-12-30T04:34:28.000+00:00"))), "13:34:28");
-        assert_eq!(fmt_event_time(Some(&json!("2026-12-30T03:45:10.000+00:00"))), "12:45:10");
+        assert_eq!(fmt_event_time(Some(&json!("2026-12-30T04:34:28.000+00:00")), 9), "13:34:28");
+        assert_eq!(fmt_event_time(Some(&json!("2026-12-30T03:45:10.000+00:00")), 9), "12:45:10");
+        assert_eq!(fmt_event_time(Some(&json!("2026-12-30T04:34:28.000+00:00")), 0), "04:34:28");
+        assert_eq!(fmt_event_time(Some(&json!("2026-12-30T04:34:28.000+00:00")), -5), "23:34:28");
     }
 
     #[test]
     fn fmt_event_time_epoch_is_jst() {
         // 1798602310 = 2026-12-30T03:45:10Z
-        assert_eq!(fmt_event_time(Some(&json!(1798602310))), "12:45:10");
+        assert_eq!(fmt_event_time(Some(&json!(1798602310)), 9), "12:45:10");
     }
 
     #[test]
     fn rows_to_logs_extracts_fields_from_raw() {
-        let (logs, _index) = rows_to_logs(&[sample_row()]);
+        let (logs, _index) = rows_to_logs(&[sample_row()], 9);
         assert_eq!(logs.len(), 1);
         let r = &logs[0];
         assert_eq!(r.time, "12:45:10");
@@ -2433,7 +2541,7 @@ mod tests {
             "last_seen": "2026-12-01 21:24:46",
             "host_count": "1",
         });
-        let (logs, _index) = rows_to_logs(&[row]);
+        let (logs, _index) = rows_to_logs(&[row], 9);
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].time, "10:55:13");
         let chips = &logs[0].chips;
@@ -2457,7 +2565,7 @@ mod tests {
             sample_row(),
             json!({"_time": "2026-12-30T03:46:10.000+00:00", "_raw": "{\"method\":\"GET\",\"path\":\"/api/users\",\"user_agent\":\"curl/8.0\"}"}),
             json!({"_time": "2026-12-30T03:47:10.000+00:00", "_raw": "{\"method\":\"GET\",\"path\":\"/.env.backup\",\"user_agent\":\"curl/8.0\"}"}),
-        ]).0
+        ], 9).0
     }
 
     #[test]
@@ -2516,7 +2624,7 @@ mod tests {
             json!({"cf.country": "AU", "count": "133"}),
             json!({"cf.country": "JP", "count": "108"}),
         ];
-        let (logs, _) = rows_to_logs(&rows);
+        let (logs, _) = rows_to_logs(&rows, 9);
         assert_eq!(compute_table_columns(&logs), vec!["cf.country".to_string(), "count".to_string()]);
     }
 
@@ -2684,6 +2792,27 @@ mod tests {
         assert_eq!(label, "吸って…");
     }
 
+    #[test]
+    fn persisted_settings_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("splunk-gpui-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let s = PersistedSettings {
+            mcp_url: Some("https://mcp.example.invalid/mcp".into()),
+            api_base: Some("https://api.example.invalid/v1".into()),
+            model: Some("m1".into()),
+            tz_offset_hours: Some(-5),
+        };
+        save_persisted_to(Some(&path), &s);
+        let loaded = load_persisted_from(Some(&path));
+        assert_eq!(loaded.mcp_url, s.mcp_url);
+        assert_eq!(loaded.api_base, s.api_base);
+        assert_eq!(loaded.model, s.model);
+        assert_eq!(loaded.tz_offset_hours, Some(-5));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Missing file yields defaults, never an error.
+        assert_eq!(load_persisted_from(Some(&path)).mcp_url, None);
+    }
+
     #[gpui::test]
     async fn secret_fields_are_masked_but_keep_content(cx: &mut gpui::TestAppContext) {
         let window = cx.add_window(|_, cx| SplunkFront::new(cx));
@@ -2805,14 +2934,27 @@ mod tests {
             view.set_mcp_url.update(cx, |i, cx| i.set_content("https://mcp.example.invalid/mcp".into(), cx));
             view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer test-token".into(), cx));
             view.set_api_key.update(cx, |i, cx| i.set_content("sk-test".into(), cx));
+            view.set_tz.update(cx, |i, cx| i.set_content("-5".into(), cx));
             view.settings_open = true;
+            // Keep the persistence side effect inside a temp file.
+            let persist = std::env::temp_dir()
+                .join(format!("splunk-gpui-test-settings-{}.json", std::process::id()));
+            view.persist_path = Some(persist.clone());
             view.apply_settings(cx);
             assert_eq!(view.cfg_api_base.as_deref(), Some("https://api.example.invalid/v1"));
             assert_eq!(view.cfg_model.as_deref(), Some("test-model"));
             assert_eq!(view.cfg_mcp.url.as_deref(), Some("https://mcp.example.invalid/mcp"));
             assert_eq!(view.cfg_mcp.authorization.as_deref(), Some("Bearer test-token"));
             assert_eq!(view.cfg_api_key.as_deref(), Some("sk-test"));
+            assert_eq!(view.tz_offset_hours, -5);
             assert!(!view.settings_open);
+            // Non-secret settings were persisted; secrets never are.
+            let saved = std::fs::read_to_string(&persist).expect("settings file written");
+            assert!(saved.contains("mcp.example.invalid"), "saved: {saved}");
+            assert!(saved.contains("\"tz_offset_hours\": -5"), "saved: {saved}");
+            assert!(!saved.contains("sk-test"), "API key must not be persisted");
+            assert!(!saved.contains("test-token"), "MCP token must not be persisted");
+            let _ = std::fs::remove_file(&persist);
         }).unwrap();
     }
 
