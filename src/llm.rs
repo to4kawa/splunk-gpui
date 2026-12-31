@@ -298,6 +298,7 @@ mod tests {
             events: serde_json::json!({"results": vec![serde_json::json!({}); n]}),
             fields: vec![],
             timeline: vec![],
+            warning: None,
         }
     }
 
