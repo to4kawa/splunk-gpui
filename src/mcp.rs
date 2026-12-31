@@ -2,7 +2,10 @@
 //!
 //! Connection is configured explicitly: env vars
 //! `SPLUNK_GPUI_MCP_URL` / `SPLUNK_GPUI_MCP_TOKEN` (Bearer) as the base,
-//! with the settings UI overrides applied on top. initialize +
+//! with the settings UI overrides applied on top. When the endpoint is
+//! behind Cloudflare Access, `SPLUNK_GPUI_CF_ACCESS_CLIENT_ID` /
+//! `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET` are sent as `CF-Access-Client-Id` /
+//! `CF-Access-Client-Secret` headers on every request. initialize +
 //! notifications/initialized, then tools/call.
 //! Credentials never leave this module (never logged or returned).
 
@@ -18,6 +21,12 @@ pub struct Config {
     pub url: String,
     /// Full Authorization header value (e.g. `Bearer <token>`), if any.
     pub authorization: Option<String>,
+    /// Cloudflare Access client ID (`CF-Access-Client-Id` header), if any.
+    /// Credential: never logged, persisted, or included in error messages.
+    pub cf_access_client_id: Option<String>,
+    /// Cloudflare Access client secret (`CF-Access-Client-Secret` header),
+    /// if any. Credential: never logged, persisted, or included in errors.
+    pub cf_access_client_secret: Option<String>,
 }
 
 /// Session-scoped MCP connection overrides (e.g. from the settings UI).
@@ -26,16 +35,57 @@ pub struct Config {
 pub struct McpOverrides {
     pub url: Option<String>,
     pub authorization: Option<String>,
+    pub cf_access_client_id: Option<String>,
+    pub cf_access_client_secret: Option<String>,
+}
+
+fn trimmed_nonempty(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name).ok().and_then(|s| trimmed_nonempty(&s))
 }
 
 /// Base config from environment variables (`SPLUNK_GPUI_MCP_URL`,
-/// `SPLUNK_GPUI_MCP_TOKEN`). A bare token is sent as `Bearer <token>`.
+/// `SPLUNK_GPUI_MCP_TOKEN`, `SPLUNK_GPUI_CF_ACCESS_CLIENT_ID`,
+/// `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET`). A bare token is sent as
+/// `Bearer <token>`.
 pub fn env_config() -> Config {
     let url = std::env::var("SPLUNK_GPUI_MCP_URL").unwrap_or_default();
     let authorization = std::env::var("SPLUNK_GPUI_MCP_TOKEN").ok()
         .map(|t| normalize_authorization(&t))
         .filter(|s| !s.is_empty());
-    Config { url, authorization }
+    Config {
+        url,
+        authorization,
+        cf_access_client_id: env_trimmed("SPLUNK_GPUI_CF_ACCESS_CLIENT_ID"),
+        cf_access_client_secret: env_trimmed("SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET"),
+    }
+}
+
+/// Cloudflare Access headers to send on every MCP request. Each header is
+/// included only when the corresponding value is set (non-empty after
+/// trimming). The values are credentials: callers must not log them.
+fn cf_access_headers(cfg: &Config) -> Vec<(&'static str, &str)> {
+    let mut headers = Vec::new();
+    if let Some(id) = cfg.cf_access_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("CF-Access-Client-Id", id));
+    }
+    if let Some(secret) = cfg
+        .cf_access_client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        headers.push(("CF-Access-Client-Secret", secret));
+    }
+    headers
 }
 
 /// True when the URL is plain http:// to a non-loopback host. Such URLs
@@ -66,13 +116,11 @@ fn normalize_authorization(v: &str) -> String {
     }
 }
 
-/// Effective MCP config: environment base with session overrides on top.
-pub fn load_config_with(ov: &McpOverrides) -> Result<Config, String> {
-    let mut cfg = env_config();
-    if let Some(u) = &ov.url {
-        if !u.trim().is_empty() {
-            cfg.url = u.trim().to_string();
-        }
+/// Apply session overrides on top of a base config. `None`/empty/whitespace
+/// override fields keep the base (environment) value.
+fn apply_overrides(mut cfg: Config, ov: &McpOverrides) -> Config {
+    if let Some(u) = ov.url.as_deref().and_then(trimmed_nonempty) {
+        cfg.url = u;
     }
     if let Some(a) = &ov.authorization {
         let v = normalize_authorization(a);
@@ -80,6 +128,18 @@ pub fn load_config_with(ov: &McpOverrides) -> Result<Config, String> {
             cfg.authorization = Some(v);
         }
     }
+    if let Some(id) = ov.cf_access_client_id.as_deref().and_then(trimmed_nonempty) {
+        cfg.cf_access_client_id = Some(id);
+    }
+    if let Some(secret) = ov.cf_access_client_secret.as_deref().and_then(trimmed_nonempty) {
+        cfg.cf_access_client_secret = Some(secret);
+    }
+    cfg
+}
+
+/// Effective MCP config: environment base with session overrides on top.
+pub fn load_config_with(ov: &McpOverrides) -> Result<Config, String> {
+    let cfg = apply_overrides(env_config(), ov);
     if cfg.url.is_empty() {
         return Err("MCP URL未設定（設定画面か環境変数 SPLUNK_GPUI_MCP_URL で指定してください）".into());
     }
@@ -149,6 +209,11 @@ impl Client {
             .header("User-Agent", USER_AGENT);
         if let Some(auth) = &self.cfg.authorization {
             req = req.header("Authorization", auth.as_str());
+        }
+        // Cloudflare Access credentials go on every request (initialize,
+        // notifications, tools/call, cancel) — this is the single funnel.
+        for (name, value) in cf_access_headers(&self.cfg) {
+            req = req.header(name, value);
         }
         if let Some(sid) = &self.session_id {
             req = req.header("Mcp-Session-Id", sid.as_str());
@@ -674,5 +739,106 @@ mod tests {
         assert_eq!(normalize_authorization("bearer tok123"), "bearer tok123");
         assert_eq!(normalize_authorization("  tok123  "), "Bearer tok123");
         assert_eq!(normalize_authorization(""), "");
+    }
+
+    #[test]
+    fn cf_access_headers_cases() {
+        let both = Config {
+            url: "https://mcp.example.invalid/mcp".into(),
+            authorization: Some("Bearer tok".into()),
+            cf_access_client_id: Some("cf-id".into()),
+            cf_access_client_secret: Some("cf-secret".into()),
+        };
+        assert_eq!(
+            cf_access_headers(&both),
+            vec![
+                ("CF-Access-Client-Id", "cf-id"),
+                ("CF-Access-Client-Secret", "cf-secret"),
+            ]
+        );
+
+        let only_id = Config { cf_access_client_secret: None, ..both.clone() };
+        assert_eq!(cf_access_headers(&only_id), vec![("CF-Access-Client-Id", "cf-id")]);
+
+        let only_secret = Config { cf_access_client_id: None, ..both.clone() };
+        assert_eq!(
+            cf_access_headers(&only_secret),
+            vec![("CF-Access-Client-Secret", "cf-secret")]
+        );
+
+        let neither = Config::default();
+        assert!(cf_access_headers(&neither).is_empty());
+
+        // Whitespace-only values are treated as unset; surrounding
+        // whitespace on real values is trimmed before sending.
+        let padded = Config {
+            cf_access_client_id: Some("  cf-id  ".into()),
+            cf_access_client_secret: Some("   ".into()),
+            ..Config::default()
+        };
+        assert_eq!(cf_access_headers(&padded), vec![("CF-Access-Client-Id", "cf-id")]);
+    }
+
+    #[test]
+    fn apply_overrides_cf_access_cases() {
+        let base = Config {
+            url: "https://env.example.invalid/mcp".into(),
+            authorization: Some("Bearer env-token".into()),
+            cf_access_client_id: Some("env-id".into()),
+            cf_access_client_secret: Some("env-secret".into()),
+        };
+
+        // No overrides: environment base is kept untouched.
+        let kept = apply_overrides(base.clone(), &McpOverrides::default());
+        assert_eq!(kept.url, base.url);
+        assert_eq!(kept.cf_access_client_id.as_deref(), Some("env-id"));
+        assert_eq!(kept.cf_access_client_secret.as_deref(), Some("env-secret"));
+
+        // Non-empty overrides replace the base values (and are trimmed).
+        let replaced = apply_overrides(
+            base.clone(),
+            &McpOverrides {
+                url: Some("  https://ui.example.invalid/mcp  ".into()),
+                authorization: Some("ui-token".into()),
+                cf_access_client_id: Some(" ui-id ".into()),
+                cf_access_client_secret: Some("ui-secret".into()),
+            },
+        );
+        assert_eq!(replaced.url, "https://ui.example.invalid/mcp");
+        assert_eq!(replaced.authorization.as_deref(), Some("Bearer ui-token"));
+        assert_eq!(replaced.cf_access_client_id.as_deref(), Some("ui-id"));
+        assert_eq!(replaced.cf_access_client_secret.as_deref(), Some("ui-secret"));
+
+        // Empty/whitespace overrides do not clear the base values.
+        let blank = apply_overrides(
+            base.clone(),
+            &McpOverrides {
+                url: Some("  ".into()),
+                authorization: Some("".into()),
+                cf_access_client_id: Some("".into()),
+                cf_access_client_secret: Some("  ".into()),
+            },
+        );
+        assert_eq!(blank.url, base.url);
+        assert_eq!(blank.authorization.as_deref(), Some("Bearer env-token"));
+        assert_eq!(blank.cf_access_client_id.as_deref(), Some("env-id"));
+        assert_eq!(blank.cf_access_client_secret.as_deref(), Some("env-secret"));
+    }
+
+    #[test]
+    fn load_config_with_error_omits_cf_credentials() {
+        // Plain-HTTP rejection must not leak credentials into the message.
+        let ov = McpOverrides {
+            url: Some("http://mcp.example.invalid/mcp".into()),
+            cf_access_client_id: Some("cf-id-marker".into()),
+            cf_access_client_secret: Some("cf-secret-marker".into()),
+            ..McpOverrides::default()
+        };
+        let err = match load_config_with(&ov) {
+            Ok(_) => panic!("plain http URL must be rejected"),
+            Err(e) => e,
+        };
+        assert!(!err.contains("cf-id-marker"), "error leaked client id: {err}");
+        assert!(!err.contains("cf-secret-marker"), "error leaked secret: {err}");
     }
 }
