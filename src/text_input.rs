@@ -123,6 +123,7 @@ impl TextInput {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn is_masked(&self) -> bool {
         self.masked
     }

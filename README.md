@@ -76,6 +76,7 @@ or seeded from environment variables at startup:
 | MCP Bearer token | `SPLUNK_GPUI_MCP_TOKEN` | — |
 | Cloudflare Access client ID (when the MCP endpoint is behind Cloudflare Access) | `SPLUNK_GPUI_CF_ACCESS_CLIENT_ID` | — |
 | Cloudflare Access client secret (when the MCP endpoint is behind Cloudflare Access) | `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET` | — |
+| Extra MCP request headers | `SPLUNK_GPUI_MCP_EXTRA_HEADERS` | — |
 | Initial SPL | `SPLUNK_GPUI_INITIAL_SPL` | `index=* \| head 10000` |
 | LLM API key (NL→SPL) | `SPLUNK_GPUI_API_KEY` | — |
 | LLM API base URL | `SPLUNK_GPUI_API_BASE` | `https://api.openai.com/v1` |
@@ -97,6 +98,66 @@ saved to a local `settings.json` (under your OS app-data directory;
 override the path with `SPLUNK_GPUI_SETTINGS_FILE`) and restored at
 startup. Bearer tokens, API keys, and Cloudflare Access credentials
 are never saved to disk.
+
+### Extra MCP request headers
+
+Generic headers can be sent on every MCP request, either from the
+Settings drawer's **追加ヘッダー** section (name + masked value rows,
+`+ ヘッダー追加` / `×` to add/remove) or via
+`SPLUNK_GPUI_MCP_EXTRA_HEADERS`. Env format: if the trimmed value
+starts with `{`, it is a JSON object of string values
+(`{"X-Foo":"bar"}`); otherwise it is newline-separated `Name: value`
+lines (split at the first `:`, name/value trimmed, blank lines and
+`#` comment lines ignored):
+
+```text
+X-Foo: bar
+X-Trace: https://example.invalid/a:b
+```
+
+Header names must be RFC 7230 tokens and cannot be reserved names
+(`Authorization`, `Content-Type`, `Accept`, `Mcp-Session-Id`,
+`User-Agent`, `Host`, `Content-Length`, `Transfer-Encoding`,
+`Connection`, `CF-Access-Client-Id`, `CF-Access-Client-Secret` — the
+last two keep their dedicated fields and pair rule). Values must be
+non-empty and contain no CR/LF/NUL or other control characters
+except tab; duplicate names (case-insensitive) are rejected. Invalid
+env headers are dropped (the Settings drawer shows the parse error);
+invalid drawer rows keep the drawer open with a Japanese error and
+apply nothing. Drawer headers merge per name (case-insensitive) on
+top of the env headers. Header **values are secrets**: they are
+never logged, never written to `settings.json`, and are redacted
+from error messages.
+
+### Named connection profiles
+
+The Settings drawer's **接続プロファイル** section can save the
+current URL / API base / model / time zone (+ extra header **names**)
+under a name (trimmed, non-empty, max 64 chars; saving with an
+existing name overwrites it). Clicking a saved profile loads it into
+the inputs, marks it active, and clears secret inputs; `削除`
+removes it. Profiles live in the same `settings.json` alongside the
+legacy top-level `mcp_url` / `api_base` / `model` /
+`tz_offset_hours` keys (kept exactly as before, so older builds
+still read the file), plus `active_profile` and a `profiles` array.
+Loading an old file without profiles works as before; malformed
+profile entries are skipped. `settings.json` only ever contains
+non-secret data — never tokens, API keys, Cloudflare Access
+credentials, or extra header values.
+
+### Optional OS credential store (opt-in)
+
+Per profile, the **OSの資格情報ストアに保存 (Windows資格情報
+マネージャー / Secret Service)** toggle (off by default) makes
+**プロファイル保存** also write that profile's secrets (MCP token,
+Cloudflare Access ID/secret, API key, extra header values) to the
+OS credential store via the `keyring` crate — Windows Credential
+Manager, macOS Keychain, or the Linux Secret Service. Switching to
+such a profile restores its secrets from the store. With the toggle
+off, behavior is unchanged: secrets stay in memory only and are
+never written to disk or any store. If the store cannot be reached,
+the non-secret profile still saves and the drawer shows
+`資格情報ストアにアクセスできません: …`.
 
 MCP connection/auth failures are shown as short friendly messages
 instead of dumping the response body. HTTP redirects are not followed
@@ -150,7 +211,9 @@ never included in error messages, and never persisted.
 Environment-variable credentials
 (`SPLUNK_GPUI_MCP_TOKEN`, `SPLUNK_GPUI_CF_ACCESS_CLIENT_ID`,
 `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET`, `SPLUNK_GPUI_API_KEY`) are likewise
-read into memory only. There is no OS credential-store integration. The
+read into memory only. The only OS credential-store integration is
+the opt-in per-profile toggle described under Configuration (off by
+default; without it, secrets are never written anywhere). The
 only thing written to disk is the non-credential `settings.json`
 described under Configuration; credentials are never persisted.
 
@@ -273,6 +336,7 @@ cargo test
 | MCP Bearer トークン | `SPLUNK_GPUI_MCP_TOKEN` | — |
 | Cloudflare Access クライアントID（MCPエンドポイントがCloudflare Access配下の場合） | `SPLUNK_GPUI_CF_ACCESS_CLIENT_ID` | — |
 | Cloudflare Access クライアントシークレット（同上） | `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET` | — |
+| 追加MCPリクエストヘッダー | `SPLUNK_GPUI_MCP_EXTRA_HEADERS` | — |
 | 初期SPL | `SPLUNK_GPUI_INITIAL_SPL` | `index=* \| head 10000` |
 | LLM APIキー（NL→SPL） | `SPLUNK_GPUI_API_KEY` | — |
 | LLM APIベースURL | `SPLUNK_GPUI_API_BASE` | `https://api.openai.com/v1` |
@@ -293,6 +357,24 @@ IDとシークレットのどちらか一方だけを設定した場合、ヘッ
 ローカルの `settings.json`（OSのアプリデータ配下。パスは
 `SPLUNK_GPUI_SETTINGS_FILE` で上書き可）に保存され、起動時に復元されます。
 Bearerトークン・APIキー・Cloudflare Access資格情報がディスクに保存されることはありません。
+
+追加ヘッダーは設定ドロワーの「追加ヘッダー」節（名前＋マスクされた値の行）か、環境変数
+`SPLUNK_GPUI_MCP_EXTRA_HEADERS` で指定できます。環境変数の形式は、トリムした値が `{` で始まる場合は
+JSONオブジェクト（`{"X-Foo":"bar"}`）、そうでなければ `名前: 値` の改行区切り（最初の `:` で分割、空白行と
+`#` コメント行は無視）です。ヘッダー名はRFC 7230トークンで、予約名（Authorization等）は使えません。
+値は秘密情報として扱われ、ログ・`settings.json`・エラーメッセージには含まれません。
+
+設定ドロワーの「接続プロファイル」節では、現在のURL・APIベース・モデル・タイムゾーンと追加ヘッダー名だけを
+名前付きプロファイルとして保存できます（名前はトリム後1〜64文字、同名保存は上書き）。プロファイル名を
+クリックすると入力欄に読み込まれアクティブになり、「削除」で削除されます。プロファイルは従来の
+トップレベルキーと並んで同じ `settings.json` に保存され、旧形式のファイルもそのまま読めます。
+資格情報（トークン・APIキー・CF情報・ヘッダー値）が `settings.json` に書かれることはありません。
+
+プロファイルごとに「OSの資格情報ストアに保存」トグルをONにした場合のみ、「プロファイル保存」でその
+プロファイルの資格情報が `keyring` クレート経由でOSの資格情報ストア（Windows資格情報マネージャー /
+macOSキーチェーン / Linux Secret Service）へ保存され、切替時に復元されます。OFF（既定）では従来どおり
+資格情報はメモリ内にのみ保持されます。ストアにアクセスできない場合はプロファイルの非秘密部分だけが
+保存され、「資格情報ストアにアクセスできません: …」と表示されます。
 
 MCPの接続・認証エラーは、応答本文（HTMLページなど）をそのまま表示せず、
 短い分かりやすいメッセージで示されます。MCPリクエストではHTTPリダイレクトを
@@ -348,7 +430,8 @@ IDとシークレットも同様の資格情報として扱われ（シークレ
 環境変数の資格情報
 （`SPLUNK_GPUI_MCP_TOKEN`、`SPLUNK_GPUI_CF_ACCESS_CLIENT_ID`、
 `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET`、`SPLUNK_GPUI_API_KEY`）も同様にメモリに
-読み込むだけです。OSの資格情報ストア連携はありません。ディスクに
+読み込むだけです。OSの資格情報ストア連携は「設定」節で述べたプロファイルごとの任意トグル（既定OFF）のみで、
+OFFの場合は資格情報がどこにも書き込まれません。ディスクに
 書き込まれるのは「設定」節で述べた資格情報以外の `settings.json` のみで、
 資格情報が保存されることはありません。
 

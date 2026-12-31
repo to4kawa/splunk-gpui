@@ -7,7 +7,9 @@ publish = false
 [dependencies]
 gpui = "0.3"
 gpui_platform = "0.3"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "vendored", "crypto-rust"] }
 ureq = { version = "=3.6.0", default-features = false, features = ["native-tls"] }
 unicode-segmentation = "1"
 regex = "1"
