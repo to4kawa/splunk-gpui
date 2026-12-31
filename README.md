@@ -50,6 +50,14 @@ server until you press Run.
   directly; there is no relay server.
 - Rust (see "Toolchain" below).
 
+### Linux build prerequisites
+
+The following packages are required on Ubuntu/Debian:
+
+```bash
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libvulkan-dev
+```
+
 ## Build & run
 
 ```powershell
@@ -238,6 +246,14 @@ Splunk MCP サーバー向けの GPUI (Rust) フロントエンドです。SPL�
   `splunk_cancel_query` ツールを公開するもの。本アプリは直接接続し、
   中継サーバーは置きません。
 - Rust（下記「ツールチェーン」参照）。
+
+#### Linux のビルド前提条件
+
+以下のパッケージは Ubuntu/Debian 向けです。
+
+```bash
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libvulkan-dev
+```
 
 ### ビルドと実行
 
