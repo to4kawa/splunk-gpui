@@ -76,15 +76,34 @@ or seeded from environment variables at startup:
 
 Settings UI values override the environment variables. A bare MCP token
 is sent as `Bearer <token>`; a value already starting with `Bearer ` is
-used as-is. When a Cloudflare Access client ID and secret are configured,
-they are sent as `CF-Access-Client-Id` / `CF-Access-Client-Secret`
-headers on every MCP request (initialize, `tools/call`, and cancel), in
-addition to `Authorization: Bearer …`. Credentials never leave the app
-process and are never logged. Non-credential settings (MCP URL, API base
-URL, model, time zone) are saved to a local `settings.json` (under your
-OS app-data directory; override the path with
-`SPLUNK_GPUI_SETTINGS_FILE`) and restored at startup. Bearer tokens, API
-keys, and Cloudflare Access credentials are never saved to disk.
+used as-is. Only when **both** a Cloudflare Access client ID and secret
+are configured are they sent as `CF-Access-Client-Id` /
+`CF-Access-Client-Secret` headers on every MCP request (initialize,
+`tools/call`, and cancel), in addition to `Authorization: Bearer …`.
+If exactly one of the ID/secret is set, **neither** header is sent and
+the settings drawer / status line shows the warning
+`CF-Access-Client-Id と Secret は両方設定してください` (set both).
+Credentials never leave the app process and are never logged.
+Non-credential settings (MCP URL, API base URL, model, time zone) are
+saved to a local `settings.json` (under your OS app-data directory;
+override the path with `SPLUNK_GPUI_SETTINGS_FILE`) and restored at
+startup. Bearer tokens, API keys, and Cloudflare Access credentials
+are never saved to disk.
+
+MCP connection/auth failures are shown as short friendly messages
+instead of dumping the response body. HTTP redirects are not followed
+for MCP requests, so a `302` stays observable: a redirect (typically a
+Cloudflare Access login redirect whose `Location` contains
+`cloudflareaccess` or `cdn-cgi/access`) or a `200` HTML login page
+shows `Cloudflare Access の認証が必要です（CF-Access-Client-Id / Secret を確認してください）`.
+A `401`/`403` shows
+`Splunk MCP の認証に失敗しました（トークンを確認してください）` — or
+`Cloudflare Access denied: …` when the response carries cf-access
+headers or other Cloudflare signals. Transport failures (DNS, connect,
+TLS, timeout) show a connection-failure message with a short reason.
+Anything else shows `MCP HTTP <status>` plus at most a short,
+single-line, sanitized snippet; HTML bodies are never included, and
+error messages never include configured credentials.
 
 ## Security & privacy
 
@@ -92,9 +111,10 @@ keys, and Cloudflare Access credentials are never saved to disk.
 
 - **MCP queries**: when you run a search, the SPL and time window are sent
   to the MCP endpoint URL you configured, with your Bearer token in the
-  `Authorization` header and, when configured, your Cloudflare Access
-  client ID/secret in the `CF-Access-Client-Id` /
-  `CF-Access-Client-Secret` headers. The app does not block plain `http://` URLs —
+  `Authorization` header and, when **both** are configured, your
+  Cloudflare Access client ID/secret in the `CF-Access-Client-Id` /
+  `CF-Access-Client-Secret` headers (with exactly one set, neither
+  header is sent). The app does not block plain `http://` URLs —
   a token sent over `http://` is visible to anyone on the network path,
   so use an HTTPS endpoint.
 - **NL → SPL generation** (only when you submit the natural-language field
@@ -129,7 +149,8 @@ described under Configuration; credentials are never persisted.
 **Recommendations**
 
 - Use HTTPS for both the MCP endpoint and the LLM API base URL. Only
-  configure Cloudflare Access credentials when the MCP endpoint actually
+  configure Cloudflare Access credentials (both the ID and the secret,
+  or neither) when the MCP endpoint actually
   requires them, and rotate the Cloudflare Access secret if it may have
   been exposed (e.g. pasted into a shell history or screenshot).
 - Give the MCP token the minimum permissions it needs — ideally a
@@ -244,15 +265,35 @@ cargo test
 
 設定画面の値が環境変数より優先されます。ベアトークンは
 `Bearer <token>` として送信され、`Bearer ` で始まる値はそのまま使われます。
-Cloudflare AccessのクライアントIDとシークレットを設定した場合は、
+Cloudflare AccessのクライアントIDとシークレットの**両方**を設定した場合は、
 `Authorization: Bearer …` に加えて `CF-Access-Client-Id` /
 `CF-Access-Client-Secret` ヘッダがすべてのMCPリクエスト
 （initialize、`tools/call`、キャンセル）に付いて送信されます。
+IDとシークレットのどちらか一方だけを設定した場合、ヘッダは**どちらも**
+送信されず、設定ドロワーとステータスに
+`CF-Access-Client-Id と Secret は両方設定してください` と警告が表示されます。
 資格情報がアプリの外に出ることはなく、ログにも記録されません。
 資格情報以外の設定（MCP URL、APIベースURL、モデル、タイムゾーン）は
 ローカルの `settings.json`（OSのアプリデータ配下。パスは
 `SPLUNK_GPUI_SETTINGS_FILE` で上書き可）に保存され、起動時に復元されます。
 Bearerトークン・APIキー・Cloudflare Access資格情報がディスクに保存されることはありません。
+
+MCPの接続・認証エラーは、応答本文（HTMLページなど）をそのまま表示せず、
+短い分かりやすいメッセージで示されます。MCPリクエストではHTTPリダイレクトを
+辿らないため、`302` がそのまま観測できます。リダイレクト（典型例は
+`Location` に `cloudflareaccess` または `cdn-cgi/access` を含む
+Cloudflare Accessへのログインリダイレクト）や、200で返るHTMLの
+ログインページでは
+`Cloudflare Access の認証が必要です（CF-Access-Client-Id / Secret を確認してください）`
+と表示されます。`401`/`403` では
+`Splunk MCP の認証に失敗しました（トークンを確認してください）` と表示され、
+応答に cf-access ヘッダなどのCloudflareの手掛かりがある場合は
+`Cloudflare Access denied: …` と表示されます。DNS・接続・TLS・
+タイムアウトなどの通信エラーでは、短い理由を添えた接続失敗メッセージが
+表示されます。その他の場合は `MCP HTTP <status>` に、最大でも
+短く1行に整形された断片（サニタイズ済み）が付くだけで、HTML本文が
+含まれることは決してありません。エラーメッセージに設定済みの
+資格情報が含まれることもありません。
 
 ### セキュリティとプライバシー
 
@@ -260,9 +301,11 @@ Bearerトークン・APIキー・Cloudflare Access資格情報がディスクに
 
 - **MCPクエリ**：検索を実行すると、SPLと時間窓が設定したMCPエンド
   ポイントURLへ、Bearerトークンを `Authorization` ヘッダに付けて
-  送信されます。設定した場合はCloudflare AccessのクライアントID/
-  シークレットも `CF-Access-Client-Id` / `CF-Access-Client-Secret`
-  ヘッダに付きます。本アプリは平文の `http://` を拒否しません。`http://`
+  送信されます。Cloudflare AccessのクライアントIDとシークレットの
+  **両方**を設定した場合は `CF-Access-Client-Id` /
+  `CF-Access-Client-Secret` ヘッダに付きます（どちらか一方だけの
+  設定では、どちらのヘッダも送信されません）。本アプリは平文の
+  `http://` を拒否しません。`http://`
   で送られたトークンは経路上の誰にでも見えるため、HTTPSエンドポイント
   を使ってください。
 - **NL → SPL 生成**（自然言語フィールドを送信し、かつAPIキーが設定

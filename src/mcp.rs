@@ -5,9 +5,16 @@
 //! with the settings UI overrides applied on top. When the endpoint is
 //! behind Cloudflare Access, `SPLUNK_GPUI_CF_ACCESS_CLIENT_ID` /
 //! `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET` are sent as `CF-Access-Client-Id` /
-//! `CF-Access-Client-Secret` headers on every request. initialize +
-//! notifications/initialized, then tools/call.
+//! `CF-Access-Client-Secret` headers on every request — but only when BOTH
+//! are set; with exactly one set, neither header is sent (see
+//! [`CF_ACCESS_PAIR_WARNING`]). initialize + notifications/initialized,
+//! then tools/call.
 //! Credentials never leave this module (never logged or returned).
+//!
+//! HTTP failures are classified into short, friendly messages (see
+//! [`classify_http_failure`] / [`classify_transport_error`]) instead of
+//! dumping the response body: redirects are not followed, so a Cloudflare
+//! Access login redirect (302) is observable as an auth error.
 
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -15,6 +22,21 @@ use std::time::Duration;
 const USER_AGENT: &str = "splunk-gpui/0.1.0";
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const HTTP_TIMEOUT_SECS: u64 = 180;
+
+/// Shown (settings drawer / status) when exactly one of the Cloudflare
+/// Access client ID / secret is set. Neither header is sent in that case.
+pub const CF_ACCESS_PAIR_WARNING: &str =
+    "CF-Access-Client-Id と Secret は両方設定してください";
+
+/// Cloudflare Access login redirect / HTML login page.
+const CF_ACCESS_AUTH_REQUIRED: &str =
+    "Cloudflare Access の認証が必要です（CF-Access-Client-Id / Secret を確認してください）";
+/// 401/403 that carries Cloudflare Access signals.
+const CF_ACCESS_DENIED: &str =
+    "Cloudflare Access denied: Cloudflare Access の認証に失敗しました（CF-Access-Client-Id / Secret を確認してください）";
+/// Plain 401/403 from the Splunk MCP server itself.
+const SPLUNK_AUTH_FAILED: &str =
+    "Splunk MCP の認証に失敗しました（トークンを確認してください）";
 
 #[derive(Clone, Default)]
 pub struct Config {
@@ -69,23 +91,46 @@ pub fn env_config() -> Config {
     }
 }
 
-/// Cloudflare Access headers to send on every MCP request. Each header is
-/// included only when the corresponding value is set (non-empty after
-/// trimming). The values are credentials: callers must not log them.
+fn trimmed_opt(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// True when exactly one of the Cloudflare Access client ID / secret is
+/// set (non-empty after trimming). Whitespace-only counts as unset.
+pub fn cf_access_pair_incomplete(id: Option<&str>, secret: Option<&str>) -> bool {
+    trimmed_opt(id).is_some() != trimmed_opt(secret).is_some()
+}
+
+/// [`cf_access_pair_incomplete`] for an effective [`Config`].
+pub fn cf_access_config_pair_incomplete(cfg: &Config) -> bool {
+    cf_access_pair_incomplete(
+        cfg.cf_access_client_id.as_deref(),
+        cfg.cf_access_client_secret.as_deref(),
+    )
+}
+
+/// [`cf_access_pair_incomplete`] for the effective config behind
+/// `ov` (environment base + session overrides), without building a
+/// client. Used by the settings UI to surface [`CF_ACCESS_PAIR_WARNING`].
+pub fn cf_access_overrides_pair_incomplete(ov: &McpOverrides) -> bool {
+    cf_access_config_pair_incomplete(&apply_overrides(env_config(), ov))
+}
+
+/// Cloudflare Access headers to send on every MCP request. Both headers
+/// are included only when BOTH the client ID and the secret are set
+/// (non-empty after trimming); with exactly one set, neither header is
+/// sent (callers surface [`CF_ACCESS_PAIR_WARNING`] in that case). The
+/// values are credentials: callers must not log them.
 fn cf_access_headers(cfg: &Config) -> Vec<(&'static str, &str)> {
-    let mut headers = Vec::new();
-    if let Some(id) = cfg.cf_access_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        headers.push(("CF-Access-Client-Id", id));
+    let id = trimmed_opt(cfg.cf_access_client_id.as_deref());
+    let secret = trimmed_opt(cfg.cf_access_client_secret.as_deref());
+    match (id, secret) {
+        (Some(id), Some(secret)) => vec![
+            ("CF-Access-Client-Id", id),
+            ("CF-Access-Client-Secret", secret),
+        ],
+        _ => Vec::new(),
     }
-    if let Some(secret) = cfg
-        .cf_access_client_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        headers.push(("CF-Access-Client-Secret", secret));
-    }
-    headers
 }
 
 /// True when the URL is plain http:// to a non-loopback host. Such URLs
@@ -156,11 +201,171 @@ pub(crate) fn build_agent() -> ureq::Agent {
         .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls_config)
+        // Do not turn HTTP statuses into ureq errors: the classifier in
+        // `post_once` needs the raw status/headers/body to produce a
+        // friendly message.
         .http_status_as_error(false)
+        // Never follow redirects for MCP requests, so a 302 (e.g. a
+        // Cloudflare Access login redirect) stays observable instead
+        // of being silently followed to an HTML login page.
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
         .build();
     ureq::Agent::new_with_config(config)
+}
+
+/// Inputs for [`classify_http_failure`]. A plain snapshot of the parts
+/// of an HTTP response that classification needs, so the classifier is
+/// a pure function testable without a live server. `body` is only ever
+/// used for a short sanitized snippet (never dumped whole).
+#[derive(Debug, Clone, Copy)]
+pub struct HttpFailureInfo<'a> {
+    pub status: u16,
+    /// `Location` header value, if any. Never echoed into the message
+    /// (it may carry login URLs / tokens).
+    pub location: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+    /// True when any response header name starts with `cf-access-`.
+    pub has_cf_access_header: bool,
+    pub server: Option<&'a str>,
+    pub body: &'a str,
+}
+
+/// Collapse whitespace (including newlines) and truncate to `max_chars`.
+fn single_line_truncate(s: &str, max_chars: usize) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max_chars).collect()
+}
+
+/// True when the response looks like an HTML page (by content type or
+/// by a leading `<!doctype html` / `<html …>` in the body).
+pub fn looks_like_html(content_type: Option<&str>, body: &str) -> bool {
+    if let Some(ct) = content_type {
+        if ct.to_ascii_lowercase().contains("text/html") {
+            return true;
+        }
+    }
+    let head: String = body.chars().take(1024).collect();
+    let lower = head.to_ascii_lowercase();
+    let trimmed = lower.trim_start();
+    trimmed.starts_with("<!doctype html")
+        || trimmed.starts_with("<html")
+        || (trimmed.starts_with('<') && lower.contains("<html"))
+}
+
+fn location_is_cf_access(location: &str) -> bool {
+    let l = location.to_ascii_lowercase();
+    l.contains("cloudflareaccess") || l.contains("cdn-cgi/access")
+}
+
+/// Short, single-line, tag-free snippet of a (non-HTML) error body.
+/// HTML bodies yield no snippet at all, so raw markup is never shown.
+fn sanitized_snippet(body: &str, content_type: Option<&str>) -> String {
+    if looks_like_html(content_type, body) {
+        return String::new();
+    }
+    let mut stripped = String::new();
+    let mut in_tag = false;
+    for ch in body.chars().take(4096) {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => stripped.push(ch),
+            _ => {}
+        }
+    }
+    single_line_truncate(&stripped, 80)
+}
+
+/// Classify an MCP HTTP failure into a short, friendly message.
+///
+/// Pure function: no I/O, no credentials involved. Rules, in order:
+/// - 3xx redirect (redirects are not followed; in practice these are
+///   Cloudflare Access login redirects, especially `Location`s
+///   containing `cloudflareaccess` / `cdn-cgi/access`) or a 2xx HTML
+///   login page -> Cloudflare Access auth required.
+/// - 401/403 -> Splunk MCP auth failed, or Cloudflare Access denied
+///   when the response carries cf-access headers / a Cloudflare
+///   server hint / a Cloudflare Access location or body.
+/// - anything else -> `MCP HTTP <status>` plus at most a short,
+///   single-line, sanitized snippet (never raw HTML).
+pub fn classify_http_failure(info: &HttpFailureInfo<'_>) -> String {
+    let body_head: String = info.body.chars().take(8192).collect::<String>().to_ascii_lowercase();
+    let server_cf = info
+        .server
+        .map(|s| s.to_ascii_lowercase().contains("cloudflare"))
+        .unwrap_or(false);
+    let cf_hint = info.has_cf_access_header
+        || server_cf
+        || info.location.map(location_is_cf_access).unwrap_or(false)
+        || body_head.contains("cloudflareaccess")
+        || body_head.contains("cdn-cgi/access")
+        || body_head.contains("cloudflare");
+    let html = looks_like_html(info.content_type, info.body);
+
+    if (300..400).contains(&info.status) {
+        return CF_ACCESS_AUTH_REQUIRED.to_string();
+    }
+    if html && (200..300).contains(&info.status) {
+        return CF_ACCESS_AUTH_REQUIRED.to_string();
+    }
+    if info.status == 401 || info.status == 403 {
+        return if cf_hint {
+            CF_ACCESS_DENIED.to_string()
+        } else {
+            SPLUNK_AUTH_FAILED.to_string()
+        };
+    }
+    let snippet = sanitized_snippet(info.body, info.content_type);
+    if snippet.is_empty() {
+        format!("MCP HTTP {}", info.status)
+    } else {
+        format!("MCP HTTP {}: {snippet}", info.status)
+    }
+}
+
+/// Classify a transport-level failure (DNS, connect, TLS, timeout, …)
+/// into a short connection-failure message with a short, single-line
+/// reason. The reason comes from the HTTP client and never contains
+/// request headers/credentials.
+pub fn classify_transport_error(reason: &str) -> String {
+    let short = single_line_truncate(reason, 120);
+    if short.is_empty() {
+        "MCPサーバーへの接続に失敗しました（ネットワークエラー）".to_string()
+    } else {
+        format!("MCPサーバーへの接続に失敗しました（{short}）")
+    }
+}
+
+/// Defence in depth: scrub configured credential values out of an
+/// error string (e.g. if a server ever echoed one back in an error
+/// body snippet). Classification messages are static by construction,
+/// so this normally changes nothing.
+fn redact_credentials(msg: String, cfg: &Config) -> String {
+    let mut secrets: Vec<String> = Vec::new();
+    if let Some(auth) = cfg.authorization.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        secrets.push(auth.to_string());
+        if let Some(prefix) = auth.get(..7) {
+            if prefix.eq_ignore_ascii_case("bearer ") {
+                if let Some(tok) = auth.get(7..).map(str::trim).filter(|t| !t.is_empty()) {
+                    secrets.push(tok.to_string());
+                }
+            }
+        }
+    }
+    for v in [
+        cfg.cf_access_client_id.as_deref(),
+        cfg.cf_access_client_secret.as_deref(),
+    ] {
+        if let Some(v) = v.map(str::trim).filter(|s| !s.is_empty()) {
+            secrets.push(v.to_string());
+        }
+    }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+    let mut out = msg;
+    for s in secrets {
+        out = out.replace(&s, "***");
+    }
+    out
 }
 
 pub struct Client {
@@ -212,6 +417,8 @@ impl Client {
         }
         // Cloudflare Access credentials go on every request (initialize,
         // notifications, tools/call, cancel) — this is the single funnel.
+        // Both headers are sent only when both values are set (see
+        // `cf_access_headers`); with exactly one set, neither is sent.
         for (name, value) in cf_access_headers(&self.cfg) {
             req = req.header(name, value);
         }
@@ -219,16 +426,40 @@ impl Client {
             req = req.header("Mcp-Session-Id", sid.as_str());
         }
         let mut resp = req.send(body.as_str())
-            .map_err(|e| format!("MCP endpoint unreachable: {e}"))?;
+            .map_err(|e| redact_credentials(classify_transport_error(&e.to_string()), &self.cfg))?;
         if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
             self.session_id = Some(sid.to_string());
         }
         let status = resp.status().as_u16();
+        // Snapshot the headers the classifier needs (owned, so the body
+        // borrow below does not conflict). Header values / the Location
+        // URL are never echoed into error messages.
+        let location = resp.headers().get("location")
+            .and_then(|v| v.to_str().ok()).map(str::to_string);
+        let content_type = resp.headers().get("content-type")
+            .and_then(|v| v.to_str().ok()).map(str::to_string);
+        let server = resp.headers().get("server")
+            .and_then(|v| v.to_str().ok()).map(str::to_string);
+        let has_cf_access_header = resp.headers().keys()
+            .any(|k| k.as_str().to_ascii_lowercase().starts_with("cf-access-"));
         let text = resp.body_mut().read_to_string()
-            .map_err(|e| format!("MCP応答の読み取り失敗 (HTTP {status}): {e}"))?;
-        if !(200..300).contains(&status) {
-            let short: String = text.chars().take(200).collect();
-            return Err(format!("MCP HTTP {status}: {short}"));
+            .map_err(|e| redact_credentials(
+                format!("MCP応答の読み取り失敗 (HTTP {status}): {}", single_line_truncate(&e.to_string(), 120)),
+                &self.cfg,
+            ))?;
+        if !(200..300).contains(&status) || looks_like_html(content_type.as_deref(), &text) {
+            // Non-2xx, or a 2xx HTML page (e.g. a Cloudflare Access
+            // login page served with 200): classify instead of dumping
+            // the body (which is typically a full HTML page).
+            let info = HttpFailureInfo {
+                status,
+                location: location.as_deref(),
+                content_type: content_type.as_deref(),
+                has_cf_access_header,
+                server: server.as_deref(),
+                body: &text,
+            };
+            return Err(redact_credentials(classify_http_failure(&info), &self.cfg));
         }
         if text.trim().is_empty() {
             return if allow_empty {
@@ -270,7 +501,13 @@ impl Client {
 }
 
 fn is_transient_error(e: &str) -> bool {
-    e.contains("unreachable")
+    // Transport failures (`classify_transport_error`), truncated body
+    // reads, empty bodies and HTTP 429/5xx are worth one retry.
+    // Auth failures (the Cloudflare Access / Splunk MCP messages) and
+    // other 4xx are not — they contain none of these markers.
+    e.contains("接続に失敗しました")
+        || e.contains("unreachable")
+        || e.contains("応答の読み取り失敗")
         || e.contains("empty MCP response")
         || e.contains("HTTP 429")
         || e.contains("HTTP 5")
@@ -671,13 +908,33 @@ mod tests {
 
     #[test]
     fn transient_error_classification() {
-        assert!(is_transient_error("MCP endpoint unreachable: timeout"));
+        // New classified messages.
+        assert!(is_transient_error(&classify_transport_error("timeout")));
         assert!(is_transient_error("empty MCP response body (HTTP 200)"));
-        assert!(is_transient_error("MCP HTTP 502: bad gateway"));
-        assert!(is_transient_error("MCP HTTP 429: slow down"));
-        assert!(!is_transient_error("MCP HTTP 401: unauthorized"));
-        assert!(!is_transient_error("MCP HTTP 403: forbidden"));
-        assert!(!is_transient_error("MCP HTTP 400: bad request"));
+        assert!(is_transient_error(&classify_http_failure(&info(502, None, None, false, None, "bad gateway"))));
+        assert!(is_transient_error(&classify_http_failure(&info(429, None, None, false, None, "slow down"))));
+        assert!(is_transient_error("MCP応答の読み取り失敗 (HTTP 200): reset"));
+        // Legacy transport wording still counts.
+        assert!(is_transient_error("MCP endpoint unreachable: timeout"));
+        // Auth / redirect / other client errors must not be retried.
+        assert!(!is_transient_error(CF_ACCESS_AUTH_REQUIRED));
+        assert!(!is_transient_error(SPLUNK_AUTH_FAILED));
+        assert!(!is_transient_error(CF_ACCESS_DENIED));
+        assert!(!is_transient_error(&classify_http_failure(&info(401, None, None, false, None, "unauthorized"))));
+        assert!(!is_transient_error(&classify_http_failure(&info(403, None, None, false, None, "forbidden"))));
+        assert!(!is_transient_error(&classify_http_failure(&info(400, None, None, false, None, "bad request"))));
+    }
+
+    /// Test helper: build an `HttpFailureInfo` snapshot concisely.
+    fn info<'a>(
+        status: u16,
+        location: Option<&'a str>,
+        content_type: Option<&'a str>,
+        has_cf_access_header: bool,
+        server: Option<&'a str>,
+        body: &'a str,
+    ) -> HttpFailureInfo<'a> {
+        HttpFailureInfo { status, location, content_type, has_cf_access_header, server, body }
     }
 
     #[test]
@@ -757,26 +1014,57 @@ mod tests {
             ]
         );
 
+        // Exactly one set: NEITHER header is sent.
         let only_id = Config { cf_access_client_secret: None, ..both.clone() };
-        assert_eq!(cf_access_headers(&only_id), vec![("CF-Access-Client-Id", "cf-id")]);
+        assert!(cf_access_headers(&only_id).is_empty());
+        assert!(cf_access_config_pair_incomplete(&only_id));
 
         let only_secret = Config { cf_access_client_id: None, ..both.clone() };
-        assert_eq!(
-            cf_access_headers(&only_secret),
-            vec![("CF-Access-Client-Secret", "cf-secret")]
-        );
+        assert!(cf_access_headers(&only_secret).is_empty());
+        assert!(cf_access_config_pair_incomplete(&only_secret));
 
         let neither = Config::default();
         assert!(cf_access_headers(&neither).is_empty());
+        assert!(!cf_access_config_pair_incomplete(&neither));
+        assert!(!cf_access_config_pair_incomplete(&both));
 
-        // Whitespace-only values are treated as unset; surrounding
-        // whitespace on real values is trimmed before sending.
+        // Whitespace-only values are treated as unset, so a padded ID
+        // with a whitespace-only secret is "exactly one set" -> neither
+        // header. When both are real, surrounding whitespace is trimmed.
         let padded = Config {
             cf_access_client_id: Some("  cf-id  ".into()),
             cf_access_client_secret: Some("   ".into()),
             ..Config::default()
         };
-        assert_eq!(cf_access_headers(&padded), vec![("CF-Access-Client-Id", "cf-id")]);
+        assert!(cf_access_headers(&padded).is_empty());
+        assert!(cf_access_config_pair_incomplete(&padded));
+
+        let padded_both = Config {
+            cf_access_client_id: Some("  cf-id  ".into()),
+            cf_access_client_secret: Some("  cf-secret  ".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            cf_access_headers(&padded_both),
+            vec![("CF-Access-Client-Id", "cf-id"), ("CF-Access-Client-Secret", "cf-secret")]
+        );
+        assert!(!cf_access_config_pair_incomplete(&padded_both));
+    }
+
+    #[test]
+    fn cf_access_pair_incomplete_cases() {
+        assert!(!cf_access_pair_incomplete(Some("id"), Some("secret")));
+        assert!(cf_access_pair_incomplete(Some("id"), None));
+        assert!(cf_access_pair_incomplete(None, Some("secret")));
+        assert!(!cf_access_pair_incomplete(None, None));
+        // Whitespace-only counts as unset on both sides.
+        assert!(cf_access_pair_incomplete(Some("  id  "), Some("   ")));
+        assert!(cf_access_pair_incomplete(Some(""), Some("secret")));
+        assert!(!cf_access_pair_incomplete(Some("  "), None));
+        assert_eq!(
+            CF_ACCESS_PAIR_WARNING,
+            "CF-Access-Client-Id と Secret は両方設定してください"
+        );
     }
 
     #[test]
@@ -840,5 +1128,173 @@ mod tests {
         };
         assert!(!err.contains("cf-id-marker"), "error leaked client id: {err}");
         assert!(!err.contains("cf-secret-marker"), "error leaked secret: {err}");
+    }
+
+    #[test]
+    fn classify_redirect_is_cf_access_auth_required() {
+        // Cloudflare Access login redirect (not followed).
+        let msg = classify_http_failure(&info(
+            302,
+            Some("https://example.cloudflareaccess.com/cdn-cgi/access/login/app?token=abc"),
+            None,
+            false,
+            None,
+            "",
+        ));
+        assert_eq!(msg, "Cloudflare Access の認証が必要です（CF-Access-Client-Id / Secret を確認してください）");
+        // The Location URL itself is never echoed.
+        assert!(!msg.contains("cloudflareaccess.com"));
+        assert!(!msg.contains("token=abc"));
+
+        let msg = classify_http_failure(&info(
+            307,
+            Some("https://mcp.example.invalid/cdn-cgi/access/login"),
+            None,
+            false,
+            None,
+            "<html>login</html>",
+        ));
+        assert_eq!(msg, CF_ACCESS_AUTH_REQUIRED);
+
+        // Any other redirect from an MCP endpoint gets the same
+        // friendly treatment (redirects are never followed).
+        let msg = classify_http_failure(&info(301, Some("https://elsewhere.example.invalid/mcp"), None, false, None, ""));
+        assert_eq!(msg, CF_ACCESS_AUTH_REQUIRED);
+    }
+
+    #[test]
+    fn classify_200_html_login_page_is_cf_access_auth_required() {
+        let html = "<!DOCTYPE html>\n<html><head><title>Sign in</title></head><body>Just a moment… cf-secret-marker</body></html>";
+        let msg = classify_http_failure(&info(200, None, Some("text/html; charset=utf-8"), false, None, html));
+        assert_eq!(msg, CF_ACCESS_AUTH_REQUIRED);
+        // No HTML / body dump, no credentials echoed from the body.
+        assert!(!msg.contains("<html"));
+        assert!(!msg.contains("Just a moment"));
+        assert!(!msg.contains("cf-secret-marker"));
+
+        // HTML detected from the body alone (no content type).
+        let msg = classify_http_failure(&info(200, None, None, false, None, html));
+        assert_eq!(msg, CF_ACCESS_AUTH_REQUIRED);
+
+        assert!(looks_like_html(Some("TEXT/HTML"), "{}"));
+        assert!(looks_like_html(None, "  <!doctype html><html></html>"));
+        assert!(!looks_like_html(Some("application/json"), r#"{"jsonrpc":"2.0"}"#));
+        assert!(!looks_like_html(Some("text/event-stream"), "data: {}\n"));
+    }
+
+    #[test]
+    fn classify_auth_failures() {
+        // Plain 401/403 -> Splunk MCP token problem.
+        assert_eq!(
+            classify_http_failure(&info(401, None, Some("application/json"), false, None, r#"{"error":"unauthorized"}"#)),
+            "Splunk MCP の認証に失敗しました（トークンを確認してください）"
+        );
+        assert_eq!(
+            classify_http_failure(&info(403, None, None, false, Some("nginx"), "forbidden")),
+            SPLUNK_AUTH_FAILED
+        );
+
+        // cf-access response header -> Cloudflare Access denied.
+        let msg = classify_http_failure(&info(403, None, None, true, None, "forbidden"));
+        assert_eq!(msg, CF_ACCESS_DENIED);
+        assert!(msg.contains("Cloudflare Access denied"), "msg: {msg}");
+
+        // Cloudflare server hint / body hint -> denied as well.
+        assert_eq!(
+            classify_http_failure(&info(403, None, None, false, Some("cloudflare"), "forbidden")),
+            CF_ACCESS_DENIED
+        );
+        assert_eq!(
+            classify_http_failure(&info(401, None, None, false, None, "cloudflareaccess login required")),
+            CF_ACCESS_DENIED
+        );
+    }
+
+    #[test]
+    fn classify_other_http_status_snippet() {
+        // Plain-text body: short, single-line snippet.
+        let msg = classify_http_failure(&info(404, None, Some("text/plain"), false, None, "not\n  found   here\n"));
+        assert_eq!(msg, "MCP HTTP 404: not found here");
+        assert!(!msg.contains('\n'));
+
+        // HTML body: status only, never the markup or its text.
+        let msg = classify_http_failure(&info(
+            502,
+            None,
+            Some("text/html"),
+            false,
+            None,
+            "<html><body><h1>502 Bad Gateway</h1>cf-secret-marker</body></html>",
+        ));
+        assert_eq!(msg, "MCP HTTP 502");
+        assert!(!msg.contains('<'));
+        assert!(!msg.contains("cf-secret-marker"));
+
+        // Tags are stripped from non-HTML bodies; whitespace collapses.
+        let msg = classify_http_failure(&info(400, None, Some("text/plain"), false, None, "<b>bad</b>   gateway\nagain"));
+        assert_eq!(msg, "MCP HTTP 400: bad gateway again");
+
+        // Long bodies are truncated to a short snippet.
+        let long = "x".repeat(500);
+        let msg = classify_http_failure(&info(500, None, Some("text/plain"), false, None, &long));
+        assert!(msg.starts_with("MCP HTTP 500: "));
+        assert!(msg.chars().count() <= "MCP HTTP 500: ".chars().count() + 80, "msg: {msg}");
+        assert!(!msg.contains('\n'));
+
+        // Empty body: status only.
+        assert_eq!(
+            classify_http_failure(&info(404, None, None, false, None, "")),
+            "MCP HTTP 404"
+        );
+    }
+
+    #[test]
+    fn classify_transport_errors() {
+        for (reason, needle) in [
+            ("timeout", "timeout"),
+            ("failed to lookup address information: Name or service not known", "lookup"),
+            ("Connection refused (os error 111)", "refused"),
+            ("tls handshake failure: certificate expired", "certificate"),
+            ("operation timed out after 180s", "timed out"),
+        ] {
+            let msg = classify_transport_error(reason);
+            assert!(msg.contains("接続に失敗しました"), "msg: {msg}");
+            assert!(msg.contains(needle), "msg {msg} should contain {needle}");
+            assert!(!msg.contains('\n'));
+        }
+
+        // Multi-line / very long reasons are collapsed and truncated.
+        let msg = classify_transport_error(&format!("boom\n{}", "y".repeat(500)));
+        assert!(msg.contains("接続に失敗しました"));
+        assert!(!msg.contains('\n'));
+        assert!(msg.chars().count() <= 160, "msg: {msg}");
+
+        assert!(classify_transport_error("").contains("接続に失敗しました"));
+        assert!(classify_transport_error("   \n ").contains("接続に失敗しました"));
+    }
+
+    #[test]
+    fn redact_credentials_cases() {
+        let cfg = Config {
+            authorization: Some("Bearer tok-marker".into()),
+            cf_access_client_id: Some("cf-id-marker".into()),
+            cf_access_client_secret: Some("cf-secret-marker".into()),
+            ..Config::default()
+        };
+        let out = redact_credentials(
+            "echo tok-marker cf-id-marker cf-secret-marker Bearer tok-marker".into(),
+            &cfg,
+        );
+        assert!(!out.contains("tok-marker"), "out: {out}");
+        assert!(!out.contains("cf-id-marker"), "out: {out}");
+        assert!(!out.contains("cf-secret-marker"), "out: {out}");
+        assert!(out.contains("***"));
+    }
+
+    #[test]
+    fn build_agent_does_not_follow_redirects() {
+        let agent = build_agent();
+        assert_eq!(agent.config().max_redirects(), 0);
+        assert!(!agent.config().http_status_as_error());
     }
 }

@@ -909,12 +909,23 @@ impl SplunkFront {
             let t = e.read(cx).text().trim().to_string();
             if t.is_empty() { None } else { Some(t) }
         };
+        // CF-Access pair check on the drawer fields as entered: exactly
+        // one of ID/secret set means neither header will be sent.
+        let cf_id_text = self.set_cf_access_client_id.read(cx).text();
+        let cf_secret_text = self.set_cf_access_client_secret.read(cx).text();
+        let cf_pair_incomplete_input = crate::mcp::cf_access_pair_incomplete(
+            Some(&cf_id_text),
+            Some(&cf_secret_text),
+        );
         self.cfg_mcp = crate::mcp::McpOverrides {
             url: opt(&self.set_mcp_url),
             authorization: opt(&self.set_mcp_auth),
             cf_access_client_id: opt(&self.set_cf_access_client_id),
             cf_access_client_secret: opt(&self.set_cf_access_client_secret),
         };
+        // …and on the effective config (env base + these overrides).
+        let cf_pair_incomplete = cf_pair_incomplete_input
+            || crate::mcp::cf_access_overrides_pair_incomplete(&self.cfg_mcp);
         self.cfg_api_base = opt(&self.set_api_base);
         self.cfg_api_key = opt(&self.set_api_key);
         if let Ok(n) = self.set_tz.read(cx).text().trim().parse::<i32>() {
@@ -933,11 +944,24 @@ impl SplunkFront {
         // Rebuild the MCP session with the new connection settings next run.
         self.mcp_client = None;
         self.settings_open = false;
-        self.status = "設定を保存しました".into();
+        self.status = if cf_pair_incomplete {
+            crate::mcp::CF_ACCESS_PAIR_WARNING.into()
+        } else {
+            "設定を保存しました".into()
+        };
         cx.notify();
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        // Live CF-Access pair warning: headers are sent only when BOTH
+        // the client ID and the secret are set, so flag the
+        // exactly-one-set state right in the drawer as the user types.
+        let cf_id_text = self.set_cf_access_client_id.read(cx).text();
+        let cf_secret_text = self.set_cf_access_client_secret.read(cx).text();
+        let cf_pair_incomplete = crate::mcp::cf_access_pair_incomplete(
+            Some(&cf_id_text),
+            Some(&cf_secret_text),
+        );
         div().id("settings-scroll").absolute().left_0().top_0().bottom_0().w(px(320.)).shadow_lg()
             .on_click(|_, _, cx| cx.stop_propagation())
             .px(px(12.)).py(px(12.))
@@ -1002,6 +1026,14 @@ impl SplunkFront {
                         div().flex().items_center().rounded_md()
                             .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
                             .child(self.set_cf_access_client_secret.clone()),
+                    )
+                    .child(
+                        div().text_xs().text_color(rgb(DANGER))
+                            .child(if cf_pair_incomplete {
+                                crate::mcp::CF_ACCESS_PAIR_WARNING
+                            } else {
+                                ""
+                            }),
                     )
                     .child(div().text_xs().text_color(rgb(DIM)).child("タイムゾーン (UTCからの時差: 時間)"))
                     .child(
@@ -2452,6 +2484,57 @@ mod tests {
             assert!(!saved.contains("cf-secret-test"), "CF Access client secret must not be persisted");
             let _ = std::fs::remove_file(&persist);
         }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn apply_settings_warns_when_cf_access_pair_incomplete(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            let persist = std::env::temp_dir()
+                .join(format!("splunk-gpui-test-cf-pair-{}.json", std::process::id()));
+            view.persist_path = Some(persist.clone());
+
+            // Exactly one set (ID only): warning in the status, and the
+            // drawer renders the same warning without panicking.
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-id-only".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("".into(), cx));
+            view.settings_open = true;
+            cx.notify();
+            view.apply_settings(cx);
+            assert!(
+                view.status.contains("CF-Access-Client-Id と Secret は両方設定してください"),
+                "status: {}",
+                view.status
+            );
+            assert_eq!(view.cfg_mcp.cf_access_client_id.as_deref(), Some("cf-id-only"));
+            assert_eq!(view.cfg_mcp.cf_access_client_secret, None);
+
+            // Secret only: same warning.
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("cf-secret-only".into(), cx));
+            view.settings_open = true;
+            view.apply_settings(cx);
+            assert!(
+                view.status.contains("CF-Access-Client-Id と Secret は両方設定してください"),
+                "status: {}",
+                view.status
+            );
+
+            // Both set: plain saved status.
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-id-test".into(), cx));
+            view.settings_open = true;
+            view.apply_settings(cx);
+            assert_eq!(view.status, "設定を保存しました");
+            let _ = std::fs::remove_file(&persist);
+        }).unwrap();
+        // Exercise the drawer warning element in a render pass.
+        window.update(cx, |view, _, cx| {
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-id-only".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("".into(), cx));
+            view.settings_open = true;
+            cx.notify();
+        }).unwrap();
+        cx.run_until_parked();
     }
 
     #[gpui::test]
