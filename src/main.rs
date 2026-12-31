@@ -23,11 +23,17 @@ mod data;
 mod llm;
 mod mcp;
 mod mock;
+mod profiles;
+mod secret_store;
 mod text_input;
 
 use assets::{start_boss_audio, DirAssets};
 use data::*;
 use mock::*;
+// Persisted settings now live in the pure `profiles` module; the legacy
+// names are re-exported here so existing callers/tests keep working.
+#[allow(unused_imports)]
+use profiles::{load_persisted_from, save_persisted_to, PersistedSettings};
 use text_input::TextInput;
 
 // Color tokens (8): background 3 layers, border, text 2 levels, accent 1, danger 1.
@@ -62,17 +68,12 @@ enum ViewMode {
     Table,
 }
 
-/// Non-secret settings persisted between restarts (MCP URL, LLM base/model,
-/// time zone). Credentials are NEVER persisted: tokens, API keys, and
-/// Cloudflare Access client id/secret live in memory only (settings drawer
-/// or env vars, per session).
-#[derive(Clone, Default)]
-struct PersistedSettings {
-    mcp_url: Option<String>,
-    api_base: Option<String>,
-    model: Option<String>,
-    tz_offset_hours: Option<i32>,
-}
+// `PersistedSettings`, `load_persisted_from`, and `save_persisted_to`
+// are defined in `crate::profiles` (pure, unit-testable) and imported
+// above. Credentials are NEVER persisted there: tokens, API keys, and
+// Cloudflare Access client id/secret live in memory only (settings
+// drawer or env vars, per session), unless the user opts into the OS
+// credential store for a profile (see `crate::secret_store`).
 
 fn settings_file_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("SPLUNK_GPUI_SETTINGS_FILE") {
@@ -89,41 +90,6 @@ fn settings_file_path() -> Option<std::path::PathBuf> {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))?;
     Some(std::path::PathBuf::from(home).join(".config").join("splunk-gpui").join("settings.json"))
-}
-
-fn load_persisted_from(path: Option<&std::path::Path>) -> PersistedSettings {
-    let Some(path) = path else { return Default::default() };
-    let Ok(text) = std::fs::read_to_string(path) else { return Default::default() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Default::default() };
-    let get = |k: &str| {
-        v.get(k)
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
-    };
-    PersistedSettings {
-        mcp_url: get("mcp_url"),
-        api_base: get("api_base"),
-        model: get("model"),
-        tz_offset_hours: v
-            .get("tz_offset_hours")
-            .and_then(|x| x.as_i64())
-            .map(|n| n.clamp(-12, 14) as i32),
-    }
-}
-
-fn save_persisted_to(path: Option<&std::path::Path>, s: &PersistedSettings) {
-    let Some(path) = path else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let v = serde_json::json!({
-        "mcp_url": s.mcp_url,
-        "api_base": s.api_base,
-        "model": s.model,
-        "tz_offset_hours": s.tz_offset_hours,
-    });
-    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
 }
 
 /// Breathing-guide phase for elapsed break time: 4s inhale, 6s exhale.
@@ -217,6 +183,21 @@ struct SplunkFront {
     tz_offset_hours: i32,
     set_tz: Entity<TextInput>,
     persist_path: Option<std::path::PathBuf>,
+    /// Full settings file (legacy top-level + named profiles), kept in
+    /// sync with what is written to settings.json. Non-secret only.
+    settings_file: crate::profiles::SettingsFile,
+    set_profile_name: Entity<TextInput>,
+    /// Dynamic extra-header rows: (name input, masked value input).
+    extra_header_rows: Vec<(Entity<TextInput>, Entity<TextInput>)>,
+    /// "OS credential store" toggle for saving the current profile.
+    use_keyring: bool,
+    /// Error shown inside the settings drawer (header / profile /
+    /// credential-store problems). Never contains secret values.
+    settings_error: Option<String>,
+    /// Profile-secret storage. Defaults to the OS keyring in the real
+    /// app; tests inject a MemoryStore/FailingStore instead (the
+    /// default store is never touched by tests).
+    secret_store: std::sync::Arc<dyn crate::secret_store::SecretStore>,
     conn_test_running: bool,
     conn_test_result: Option<Result<String, String>>,
     conn_test_id: usize,
@@ -244,7 +225,8 @@ impl SplunkFront {
         let spl_input = cx.new(|cx| TextInput::new(cx, "SPL", spl_initial));
         let env_cfg = crate::mcp::env_config();
         let persist_path = settings_file_path();
-        let persisted = load_persisted_from(persist_path.as_deref());
+        let settings_file = crate::profiles::load_settings_from(persist_path.as_deref());
+        let persisted = settings_file.current.clone();
         let tz_initial: i32 = persisted
             .tz_offset_hours
             .or_else(|| {
@@ -281,6 +263,29 @@ impl SplunkFront {
             input.set_masked(true, cx);
             input
         });
+        let set_profile_name = cx.new(|cx| {
+            TextInput::new(cx, "プロファイル名", settings_file.active_profile.as_deref().unwrap_or(""))
+        });
+        // Seed extra-header rows from the env headers (values shown
+        // masked, exactly like the CF secret field).
+        let mut extra_header_rows: Vec<(Entity<TextInput>, Entity<TextInput>)> = Vec::new();
+        for (name, value) in &env_cfg.extra_headers {
+            let name_owned = name.clone();
+            let value_owned = value.clone();
+            let name_input = cx.new(move |cx| TextInput::new(cx, "ヘッダー名", &name_owned));
+            let value_input = cx.new(move |cx| {
+                let mut input = TextInput::new(cx, "値", &value_owned);
+                input.set_masked(true, cx);
+                input
+            });
+            extra_header_rows.push((name_input, value_input));
+        }
+        let active_use_keyring = settings_file
+            .active_profile
+            .as_deref()
+            .and_then(|n| settings_file.profile(n))
+            .map(|p| p.use_keyring)
+            .unwrap_or(false);
         let logs = mock_logs();
         let table_columns = compute_table_columns(&logs);
         let index = build_index_from_logs(&logs);
@@ -351,6 +356,7 @@ impl SplunkFront {
                 authorization: None,
                 cf_access_client_id: None,
                 cf_access_client_secret: None,
+                extra_headers: Vec::new(),
             },
             set_mcp_url,
             set_mcp_auth,
@@ -359,6 +365,12 @@ impl SplunkFront {
             tz_offset_hours: tz_initial,
             set_tz,
             persist_path,
+            settings_file,
+            set_profile_name,
+            extra_header_rows,
+            use_keyring: active_use_keyring,
+            settings_error: None,
+            secret_store: std::sync::Arc::new(crate::secret_store::KeyringStore::new()),
             conn_test_running: false,
             conn_test_result: None,
             conn_test_id: 0,
@@ -911,11 +923,278 @@ impl SplunkFront {
         }
     }
 
+    fn opt_text(entity: &Entity<TextInput>, cx: &gpui::App) -> Option<String> {
+        let t = entity.read(cx).text().trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    }
+
+    fn add_extra_header_row(&mut self, cx: &mut Context<Self>, name: &str, value: &str) {
+        let name_owned = name.to_string();
+        let value_owned = value.to_string();
+        let name_input = cx.new(move |cx| TextInput::new(cx, "ヘッダー名", &name_owned));
+        let value_input = cx.new(move |cx| {
+            let mut input = TextInput::new(cx, "値", &value_owned);
+            input.set_masked(true, cx);
+            input
+        });
+        self.extra_header_rows.push((name_input, value_input));
+    }
+
+    fn rebuild_extra_header_rows(&mut self, cx: &mut Context<Self>, headers: &[(String, String)]) {
+        self.extra_header_rows.clear();
+        for (name, value) in headers {
+            self.add_extra_header_row(cx, name, value);
+        }
+    }
+
+    /// Raw (untrimmed) rows, skipping rows where both name and value
+    /// are empty. Validation (trimming included) is the caller's job.
+    fn collect_extra_header_rows(&self, cx: &mut Context<Self>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (name_input, value_input) in &self.extra_header_rows {
+            let name = name_input.read(cx).text();
+            let value = value_input.read(cx).text();
+            if name.trim().is_empty() && value.trim().is_empty() {
+                continue;
+            }
+            out.push((name, value));
+        }
+        out
+    }
+
+    fn persist_settings_file(&self) {
+        crate::profiles::save_settings_to(self.persist_path.as_deref(), &self.settings_file);
+    }
+
+    fn settings_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.settings_error = Some(msg.clone());
+        self.status = msg;
+        cx.notify();
+    }
+
+    /// "プロファイル保存" button: save the current non-secret input
+    /// values (plus extra header NAMES and the keyring flag) as a
+    /// named profile. Secrets are written to the OS credential store
+    /// ONLY when the toggle is ON; a store error still saves the
+    /// non-secret profile and surfaces a Japanese message.
+    fn save_current_profile(&mut self, cx: &mut Context<Self>) {
+        let raw_name = self.set_profile_name.read(cx).text();
+        let name = match crate::profiles::validate_profile_name(&raw_name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.settings_error(e, cx);
+                return;
+            }
+        };
+        let rows = self.collect_extra_header_rows(cx);
+        let mut header_names: Vec<String> = Vec::new();
+        for (n, _) in &rows {
+            let n = n.trim().to_string();
+            if let Err(e) = crate::mcp::validate_header_name(&n) {
+                self.settings_error(e, cx);
+                return;
+            }
+            if header_names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                self.settings_error(format!("ヘッダー名 {n} が重複しています"), cx);
+                return;
+            }
+            header_names.push(n);
+        }
+        let tz: i32 = self
+            .set_tz
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<i32>()
+            .map(|n| n.clamp(-12, 14))
+            .unwrap_or(self.tz_offset_hours);
+        let current = PersistedSettings {
+            mcp_url: Self::opt_text(&self.set_mcp_url, cx),
+            api_base: Self::opt_text(&self.set_api_base, cx),
+            model: Self::opt_text(&self.set_model, cx),
+            tz_offset_hours: Some(tz),
+        };
+        // Remember whether a profile with this name previously stored
+        // its secrets in the credential store: if it did and the toggle
+        // is now OFF, its stale store entry is deleted below.
+        let previously_used_keyring = self
+            .settings_file
+            .profile(&name)
+            .map(|p| p.use_keyring)
+            .unwrap_or(false);
+        let profile = crate::profiles::Profile {
+            name: name.clone(),
+            mcp_url: current.mcp_url.clone(),
+            api_base: current.api_base.clone(),
+            model: current.model.clone(),
+            tz_offset_hours: current.tz_offset_hours,
+            extra_header_names: header_names,
+            use_keyring: self.use_keyring,
+        };
+        if let Err(e) = self.settings_file.upsert_profile(profile) {
+            self.settings_error(e, cx);
+            return;
+        }
+        self.settings_file.active_profile = Some(name.clone());
+        self.settings_file.current = current;
+        self.persist_settings_file();
+        if self.use_keyring {
+            // Toggle ON: write secrets to the OS credential store.
+            let mut extra_header_values = std::collections::BTreeMap::new();
+            for (n, v) in &rows {
+                let v = v.trim();
+                if !v.is_empty() {
+                    extra_header_values.insert(n.trim().to_string(), v.to_string());
+                }
+            }
+            let secrets = crate::secret_store::ProfileSecrets {
+                mcp_authorization: Self::opt_text(&self.set_mcp_auth, cx),
+                cf_access_client_id: Self::opt_text(&self.set_cf_access_client_id, cx),
+                cf_access_client_secret: Self::opt_text(&self.set_cf_access_client_secret, cx),
+                api_key: Self::opt_text(&self.set_api_key, cx),
+                extra_header_values,
+            };
+            match self.secret_store.save(&name, &secrets) {
+                Ok(()) => {
+                    self.settings_error = None;
+                    self.status = format!("プロファイル「{name}」を保存しました");
+                }
+                Err(e) => {
+                    // The non-secret profile above is already saved;
+                    // only the credential-store write failed.
+                    self.settings_error(format!("資格情報ストアにアクセスできません: {e}"), cx);
+                    return;
+                }
+            }
+        } else {
+            // Toggle OFF (default): secrets never reach disk or a store.
+            // If this profile previously used the store, delete its now
+            // stale entry (best effort: the non-secret profile above is
+            // already saved, so a failure only surfaces a message).
+            if previously_used_keyring {
+                if let Err(e) = self.secret_store.delete(&name) {
+                    self.settings_error(format!("資格情報ストアにアクセスできません: {e}"), cx);
+                    return;
+                }
+            }
+            self.settings_error = None;
+            self.status = format!("プロファイル「{name}」を保存しました");
+        }
+        cx.notify();
+    }
+
+    /// Clicking a saved profile: load its non-secret values into the
+    /// inputs, set extra-header rows to its header names with EMPTY
+    /// values, and clear secret inputs — unless the profile uses the
+    /// credential store and loading succeeds, in which case secrets
+    /// are filled back in. Marks the profile active (persisted).
+    fn switch_to_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self.settings_file.profile(name).cloned() else {
+            self.settings_error(format!("プロファイル「{name}」が見つかりません"), cx);
+            return;
+        };
+        self.set_mcp_url.update(cx, |i, cx| i.set_content(profile.mcp_url.clone().unwrap_or_default(), cx));
+        self.set_api_base.update(cx, |i, cx| i.set_content(profile.api_base.clone().unwrap_or_default(), cx));
+        self.set_model.update(cx, |i, cx| i.set_content(profile.model.clone().unwrap_or_default(), cx));
+        let tz = profile.tz_offset_hours.unwrap_or(self.tz_offset_hours);
+        self.set_tz.update(cx, |i, cx| i.set_content(tz.to_string(), cx));
+        self.set_profile_name.update(cx, |i, cx| i.set_content(profile.name.clone(), cx));
+        // Clear every secret input first.
+        self.set_mcp_auth.update(cx, |i, cx| i.set_content(String::new(), cx));
+        self.set_cf_access_client_id.update(cx, |i, cx| i.set_content(String::new(), cx));
+        self.set_cf_access_client_secret.update(cx, |i, cx| i.set_content(String::new(), cx));
+        self.set_api_key.update(cx, |i, cx| i.set_content(String::new(), cx));
+        let empty_headers: Vec<(String, String)> = profile
+            .extra_header_names
+            .iter()
+            .map(|n| (n.clone(), String::new()))
+            .collect();
+        self.rebuild_extra_header_rows(cx, &empty_headers);
+        self.use_keyring = profile.use_keyring;
+        self.settings_error = None;
+        if profile.use_keyring {
+            match self.secret_store.load(&profile.name) {
+                Ok(Some(secrets)) => {
+                    if let Some(v) = &secrets.mcp_authorization {
+                        self.set_mcp_auth.update(cx, |i, cx| i.set_content(v.clone(), cx));
+                    }
+                    if let Some(v) = &secrets.cf_access_client_id {
+                        self.set_cf_access_client_id.update(cx, |i, cx| i.set_content(v.clone(), cx));
+                    }
+                    if let Some(v) = &secrets.cf_access_client_secret {
+                        self.set_cf_access_client_secret.update(cx, |i, cx| i.set_content(v.clone(), cx));
+                    }
+                    if let Some(v) = &secrets.api_key {
+                        self.set_api_key.update(cx, |i, cx| i.set_content(v.clone(), cx));
+                    }
+                    for (name_input, value_input) in &self.extra_header_rows {
+                        let hname = name_input.read(cx).text();
+                        if let Some((_, val)) = secrets
+                            .extra_header_values
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(hname.trim()))
+                        {
+                            let val = val.clone();
+                            value_input.update(cx, |i, cx| i.set_content(val, cx));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.settings_error(format!("資格情報ストアにアクセスできません: {e}"), cx);
+                    // Fall through: the profile is still switched and
+                    // marked active with cleared secrets.
+                }
+            }
+        }
+        self.settings_file.active_profile = Some(profile.name.clone());
+        self.settings_file.current = PersistedSettings {
+            mcp_url: profile.mcp_url.clone(),
+            api_base: profile.api_base.clone(),
+            model: profile.model.clone(),
+            tz_offset_hours: profile.tz_offset_hours,
+        };
+        self.persist_settings_file();
+        cx.notify();
+    }
+
+    /// Delete a profile from settings.json and, best effort, its
+    /// credential-store entry — but only touch the credential store
+    /// when the deleted profile actually used it (`use_keyring`). A
+    /// profile that never used the store must not touch the OS
+    /// keyring or surface a keyring error.
+    fn delete_profile_by_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        let was_keyring = self.settings_file.profile(name).map(|p| p.use_keyring);
+        let Some(was_keyring) = was_keyring else {
+            return;
+        };
+        if !self.settings_file.delete_profile(name) {
+            return;
+        }
+        self.persist_settings_file();
+        if was_keyring {
+            if let Err(e) = self.secret_store.delete(name) {
+                self.settings_error(format!("資格情報ストアにアクセスできません: {e}"), cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
     /// MCP overrides built from the CURRENT drawer field values
-    /// (trimmed; empty -> `None`, falling back to env vars). Shared by
-    /// 保存 (`apply_settings`) and the connection test, which must not
-    /// save/apply anything.
+    /// (trimmed; empty -> `None`, falling back to env vars), including
+    /// the drawer's extra header rows. Shared by 保存 (`apply_settings`)
+    /// and the connection test, which must not save/apply anything.
+    /// Extra headers are validated (normalized/trimmed) when valid; on
+    /// a validation error the raw rows are passed through so downstream
+    /// validation (`load_config_with`) surfaces the same error instead
+    /// of silently dropping them. Callers that must not proceed on
+    /// invalid headers (`apply_settings`, `start_conn_test`) validate
+    /// explicitly before using this helper.
     fn drawer_mcp_overrides(&self, cx: &mut Context<Self>) -> crate::mcp::McpOverrides {
+        let header_rows = self.collect_extra_header_rows(cx);
+        let extra_headers =
+            crate::mcp::validate_extra_headers(&header_rows).unwrap_or(header_rows);
         let opt = |e: &Entity<TextInput>| -> Option<String> {
             let t = e.read(cx).text().trim().to_string();
             if t.is_empty() { None } else { Some(t) }
@@ -925,6 +1204,7 @@ impl SplunkFront {
             authorization: opt(&self.set_mcp_auth),
             cf_access_client_id: opt(&self.set_cf_access_client_id),
             cf_access_client_secret: opt(&self.set_cf_access_client_secret),
+            extra_headers,
         }
     }
 
@@ -933,6 +1213,15 @@ impl SplunkFront {
     /// from a superseded run (stale `conn_test_id`) are dropped.
     fn start_conn_test(&mut self, cx: &mut Context<Self>) {
         if self.conn_test_running {
+            return;
+        }
+        // Validate the extra header rows first: on invalid headers show
+        // the validation error (in the connection-test result line and
+        // the drawer error) instead of running the test.
+        let header_rows = self.collect_extra_header_rows(cx);
+        if let Err(e) = crate::mcp::validate_extra_headers(&header_rows) {
+            self.conn_test_result = Some(Err(e.clone()));
+            self.settings_error(e, cx);
             return;
         }
         let ov = self.drawer_mcp_overrides(cx);
@@ -961,6 +1250,15 @@ impl SplunkFront {
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        // Extra headers first: on any validation error, keep the
+        // drawer open, show the error, and apply nothing. (On success
+        // `drawer_mcp_overrides` below re-collects the validated rows.)
+        let header_rows = self.collect_extra_header_rows(cx);
+        if let Err(e) = crate::mcp::validate_extra_headers(&header_rows) {
+            self.settings_error(e, cx);
+            return;
+        }
+        self.settings_error = None;
         let model = self.set_model.read(cx).text().trim().to_string();
         self.cfg_model = if model.is_empty() { None } else { Some(model) };
         // CF-Access pair check on the drawer fields as entered: exactly
@@ -985,15 +1283,15 @@ impl SplunkFront {
             self.tz_offset_hours = n.clamp(-12, 14);
         }
         // Persist non-secret settings only; credentials stay session-scoped.
-        save_persisted_to(
-            self.persist_path.as_deref(),
-            &PersistedSettings {
-                mcp_url: self.cfg_mcp.url.clone(),
-                api_base: self.cfg_api_base.clone(),
-                model: self.cfg_model.clone(),
-                tz_offset_hours: Some(self.tz_offset_hours),
-            },
-        );
+        // Extra header VALUES are secrets: they are never written here
+        // (only names ever reach settings.json, via saved profiles).
+        self.settings_file.current = PersistedSettings {
+            mcp_url: self.cfg_mcp.url.clone(),
+            api_base: self.cfg_api_base.clone(),
+            model: self.cfg_model.clone(),
+            tz_offset_hours: Some(self.tz_offset_hours),
+        };
+        self.persist_settings_file();
         // Rebuild the MCP session with the new connection settings next run.
         self.mcp_client = None;
         self.settings_open = false;
@@ -1015,6 +1313,143 @@ impl SplunkFront {
             Some(&cf_id_text),
             Some(&cf_secret_text),
         );
+        // Drawer error: the last settings/profile/store problem, or
+        // the dropped env-header parse error. Never contains secrets.
+        let settings_error_text = self
+            .settings_error
+            .clone()
+            .or_else(crate::mcp::env_extra_headers_error)
+            .unwrap_or_default();
+        // --- "接続プロファイル" section (built ahead for the chain below) ---
+        let mut profile_rows: Vec<AnyElement> = Vec::new();
+        profile_rows.push(
+            div().text_sm().font_weight(FontWeight::BOLD).child("接続プロファイル").into_any_element(),
+        );
+        if self.settings_file.profiles.is_empty() {
+            profile_rows.push(
+                div().text_xs().text_color(rgb(DIM)).child("保存済みプロファイルはありません").into_any_element(),
+            );
+        } else {
+            for (idx, profile) in self.settings_file.profiles.iter().enumerate() {
+                let pname = profile.name.clone();
+                let active = self.settings_file.active_profile.as_deref() == Some(pname.as_str());
+                let label = format!(
+                    "{}{}{}",
+                    if active { "● " } else { "" },
+                    pname.as_str(),
+                    if profile.use_keyring { " (資格情報ストア)" } else { "" }
+                );
+                let pname_switch = pname.clone();
+                profile_rows.push(
+                    div().flex().flex_row().items_center().gap(px(6.))
+                        .child(
+                            div().id(("profile-switch", idx)).flex_1().min_w_0()
+                                .px(px(8.)).py(px(3.)).rounded_sm().cursor_pointer()
+                                .bg(rgb(if active { ACCENT } else { PANEL2 }))
+                                .border_1().border_color(rgb(BORDER))
+                                .text_xs().text_color(rgb(if active { 0x1a1206 } else { TEXT }))
+                                .hover(|s| s.bg(rgb(BORDER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.switch_to_profile(&pname_switch, cx)
+                                }))
+                                .child(label),
+                        )
+                        .child(
+                            div().id(("profile-delete", idx)).px(px(8.)).py(px(3.)).rounded_sm()
+                                .cursor_pointer().border_1().border_color(rgb(BORDER))
+                                .text_xs().text_color(rgb(DIM))
+                                .hover(|s| s.text_color(rgb(DANGER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_profile_by_name(&pname, cx);
+                                }))
+                                .child("削除"),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        profile_rows.push(div().text_xs().text_color(rgb(DIM)).child("プロファイル名").into_any_element());
+        profile_rows.push(
+            div().flex().items_center().rounded_md()
+                .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
+                .child(self.set_profile_name.clone())
+                .into_any_element(),
+        );
+        let toggle_label = format!(
+            "{} OSの資格情報ストアに保存 (Windows資格情報マネージャー / Secret Service)",
+            if self.use_keyring { "☑" } else { "☐" }
+        );
+        profile_rows.push(
+            div().id("profile-use-keyring").px(px(8.)).py(px(4.)).rounded_sm().cursor_pointer()
+                .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER))
+                .text_xs().text_color(rgb(if self.use_keyring { TEXT } else { DIM }))
+                .hover(|s| s.bg(rgb(BORDER)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.use_keyring = !this.use_keyring;
+                    cx.notify();
+                }))
+                .child(toggle_label)
+                .into_any_element(),
+        );
+        profile_rows.push(
+            div().id("profile-save").px(px(12.)).py(px(5.)).rounded_md().cursor_pointer()
+                .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER))
+                .text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT))
+                .hover(|s| s.bg(rgb(BORDER)))
+                .on_click(cx.listener(|this, _, _, cx| this.save_current_profile(cx)))
+                .child("プロファイル保存")
+                .into_any_element(),
+        );
+        // --- "追加ヘッダー" section ---
+        let mut header_rows: Vec<AnyElement> = Vec::new();
+        header_rows.push(
+            div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("追加ヘッダー").into_any_element(),
+        );
+        for (idx, (name_input, value_input)) in self.extra_header_rows.iter().enumerate() {
+            let name_el = name_input.clone();
+            let value_el = value_input.clone();
+            header_rows.push(
+                div().flex().flex_row().items_center().gap(px(6.))
+                    .child(
+                        div().flex_1().min_w_0().flex().items_center().rounded_md()
+                            .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
+                            .child(name_el),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().flex().items_center().rounded_md()
+                            .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
+                            .child(value_el),
+                    )
+                    .child(
+                        div().id(("extra-header-remove", idx)).px(px(6.)).py(px(2.)).rounded_sm()
+                            .cursor_pointer().border_1().border_color(rgb(BORDER))
+                            .text_xs().text_color(rgb(DIM))
+                            .hover(|s| s.text_color(rgb(DANGER)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if idx < this.extra_header_rows.len() {
+                                    this.extra_header_rows.remove(idx);
+                                }
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        header_rows.push(
+            div().id("extra-header-add").px(px(10.)).py(px(3.)).rounded_md().cursor_pointer()
+                .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER))
+                .text_xs().text_color(rgb(TEXT))
+                .hover(|s| s.bg(rgb(BORDER)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.add_extra_header_row(cx, "", "");
+                    cx.notify();
+                }))
+                .child("+ ヘッダー追加")
+                .into_any_element(),
+        );
+
         // Connection-test result line under the button. Ok summaries that
         // carry a missing-tool warning / tools/list failure are shown in
         // DANGER; plain OK summaries use TEXT. Err is always DANGER.
@@ -1052,6 +1487,11 @@ impl SplunkFront {
                                     }))
                                     .child("×"),
                             ),
+                    )
+                    .children(profile_rows)
+                    .child(
+                        div().text_xs().text_color(rgb(DANGER))
+                            .child(settings_error_text.clone()),
                     )
                     .child(div().text_xs().text_color(rgb(DIM)).child("LLMモデル"))
                     .child(
@@ -1103,6 +1543,7 @@ impl SplunkFront {
                                 ""
                             }),
                     )
+                    .children(header_rows)
                     .child(div().text_xs().text_color(rgb(DIM)).child("タイムゾーン (UTCからの時差: 時間)"))
                     .child(
                         div().flex().items_center().rounded_md()
@@ -1110,7 +1551,11 @@ impl SplunkFront {
                             .child(self.set_tz.clone()),
                     )
                     .child(div().text_xs().text_color(rgb(DIM))
-                        .child("資格情報（トークン・APIキー・CF-Access ID/シークレット）はこの起動中のみ有効で保存されません。MCP URL・APIベースURL・モデル・タイムゾーンは settings.json に保存され、次回起動時に読み込まれます。環境変数 SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN / SPLUNK_GPUI_CF_ACCESS_CLIENT_ID / SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET / SPLUNK_GPUI_API_KEY / SPLUNK_GPUI_API_BASE / SPLUNK_GPUI_MODEL / SPLUNK_GPUI_TZ_OFFSET_HOURS でも指定できます（起動時の初期値）。"))
+                        .child("資格情報（トークン・APIキー・CF-Access ID/シークレット・追加ヘッダー値）はこの起動中のみ有効で保存されません。MCP URL・APIベースURL・モデル・タイムゾーンと接続プロファイル（名前・追加ヘッダー名のみ）は settings.json に保存され、次回起動時に読み込まれます。追加ヘッダーは環境変数 SPLUNK_GPUI_MCP_EXTRA_HEADERS でも指定できます（JSONオブジェクト {\"X-Foo\":\"bar\"} 形式、または '名前: 値' の改行区切り）。ヘッダー値はプロファイル保存時も保存されません。資格情報ストアのオプションをONにしてプロファイル保存した場合にのみ、資格情報がOSの資格情報ストアへ保存されます。環境変数 SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN / SPLUNK_GPUI_CF_ACCESS_CLIENT_ID / SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET / SPLUNK_GPUI_MCP_EXTRA_HEADERS / SPLUNK_GPUI_API_KEY / SPLUNK_GPUI_API_BASE / SPLUNK_GPUI_MODEL / SPLUNK_GPUI_TZ_OFFSET_HOURS でも指定できます（起動時の初期値）。"))
+                    .child(
+                        div().text_xs().text_color(rgb(DANGER))
+                            .child(settings_error_text),
+                    )
                     .child(
                         div().id("settings-save").px(px(12.)).py(px(5.)).rounded_md().cursor_pointer()
                             .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER))
@@ -2180,7 +2625,7 @@ mod tests {
     #[gpui::test]
     async fn chip_filters_visible_via_index(cx: &mut gpui::TestAppContext) {
         let window = cx.add_window(|_, cx| SplunkFront::new(cx));
-        window.update(cx, |view, _, cx| {
+        window.update(cx, |view, _, _| {
             view.logs = grep_fixture_logs();
             view.index = build_index_from_logs(&view.logs);
             view.refresh_visible();
@@ -2662,6 +3107,91 @@ mod tests {
         assert_eq!(text, "こんにちは");
     }
 
+    fn temp_settings_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("splunk-gpui-test-{tag}-{}.json", std::process::id()))
+    }
+
+    #[gpui::test]
+    async fn profile_save_and_switch_restores_secrets_from_memory_store(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::secret_store::SecretStore;
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        let memory = crate::secret_store::MemoryStore::new();
+        window.update(cx, |view, _, cx| {
+            // Inject the in-memory store: tests never touch the real keyring.
+            view.secret_store = std::sync::Arc::new(memory.clone());
+            let persist = temp_settings_path("profile-keyring");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.extra_header_rows.clear();
+            view.use_keyring = true;
+            view.set_profile_name.update(cx, |i, cx| i.set_content("work".into(), cx));
+            view.set_mcp_url.update(cx, |i, cx| i.set_content("https://mcp.example.invalid/mcp".into(), cx));
+            view.set_api_base.update(cx, |i, cx| i.set_content("https://api.example.invalid/v1".into(), cx));
+            view.set_model.update(cx, |i, cx| i.set_content("test-model".into(), cx));
+            view.set_tz.update(cx, |i, cx| i.set_content("3".into(), cx));
+            view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer mcp-secret-marker".into(), cx));
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-id-marker".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("cf-secret-marker".into(), cx));
+            view.set_api_key.update(cx, |i, cx| i.set_content("sk-secret-marker".into(), cx));
+            view.add_extra_header_row(cx, "X-Custom", "header-secret-marker");
+
+            view.save_current_profile(cx);
+            assert_eq!(view.settings_error, None, "status: {}", view.status);
+            let saved_profile = view.settings_file.profile("work").expect("profile saved");
+            assert!(saved_profile.use_keyring);
+            assert_eq!(saved_profile.extra_header_names, vec!["X-Custom".to_string()]);
+            assert_eq!(view.settings_file.active_profile.as_deref(), Some("work"));
+
+            // Toggle ON wrote the secrets to the (memory) store...
+            let secrets = memory.load("work").unwrap().expect("secrets saved to store");
+            assert_eq!(secrets.mcp_authorization.as_deref(), Some("Bearer mcp-secret-marker"));
+            assert_eq!(secrets.cf_access_client_id.as_deref(), Some("cf-id-marker"));
+            assert_eq!(secrets.cf_access_client_secret.as_deref(), Some("cf-secret-marker"));
+            assert_eq!(secrets.api_key.as_deref(), Some("sk-secret-marker"));
+            assert_eq!(secrets.extra_header_values.get("X-Custom").map(String::as_str), Some("header-secret-marker"));
+
+            // ...but never to settings.json (names only).
+            let saved = std::fs::read_to_string(&persist).expect("settings file written");
+            assert!(saved.contains("\"work\""), "saved: {saved}");
+            assert!(saved.contains("X-Custom"), "saved: {saved}");
+            for secret in ["mcp-secret-marker", "cf-secret-marker", "cf-id-marker", "sk-secret-marker", "header-secret-marker"] {
+                assert!(!saved.contains(secret), "settings.json leaked {secret}: {saved}");
+            }
+
+            // Scramble the inputs, then switch back to the profile:
+            // non-secret values load, secrets are restored from the store.
+            view.set_mcp_url.update(cx, |i, cx| i.set_content("https://junk.example.invalid/mcp".into(), cx));
+            view.set_model.update(cx, |i, cx| i.set_content("junk-model".into(), cx));
+            view.set_mcp_auth.update(cx, |i, cx| i.set_content("junk-token".into(), cx));
+            view.set_api_key.update(cx, |i, cx| i.set_content("junk-key".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("junk-cf".into(), cx));
+            view.switch_to_profile("work", cx);
+            assert_eq!(view.set_mcp_url.read(cx).text(), "https://mcp.example.invalid/mcp");
+            assert_eq!(view.set_model.read(cx).text(), "test-model");
+            assert_eq!(view.set_api_base.read(cx).text(), "https://api.example.invalid/v1");
+            assert_eq!(view.set_tz.read(cx).text(), "3");
+            assert_eq!(view.set_mcp_auth.read(cx).text(), "Bearer mcp-secret-marker");
+            assert_eq!(view.set_cf_access_client_id.read(cx).text(), "cf-id-marker");
+            assert_eq!(view.set_cf_access_client_secret.read(cx).text(), "cf-secret-marker");
+            assert_eq!(view.set_api_key.read(cx).text(), "sk-secret-marker");
+            assert_eq!(view.extra_header_rows.len(), 1);
+            assert_eq!(view.extra_header_rows[0].0.read(cx).text(), "X-Custom");
+            assert_eq!(view.extra_header_rows[0].1.read(cx).text(), "header-secret-marker");
+            assert!(view.extra_header_rows[0].1.read(cx).is_masked());
+            assert_eq!(view.settings_file.active_profile.as_deref(), Some("work"));
+
+            // Delete removes the profile, clears active, and its store entry.
+            view.delete_profile_by_name("work", cx);
+            assert!(view.settings_file.profile("work").is_none());
+            assert_eq!(view.settings_file.active_profile, None);
+            assert_eq!(memory.load("work").unwrap(), None);
+
+            let _ = std::fs::remove_file(&persist);
+        }).unwrap();
+    }
+
     #[gpui::test]
     async fn drawer_mcp_overrides_reads_drawer_values(cx: &mut gpui::TestAppContext) {
         let window = cx.add_window(|_, cx| SplunkFront::new(cx));
@@ -2670,14 +3200,143 @@ mod tests {
             view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer drawer-token".into(), cx));
             view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-id-drawer".into(), cx));
             view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("   ".into(), cx));
+            // Extra header rows are included (validated/trimmed).
+            view.extra_header_rows.clear();
+            view.add_extra_header_row(cx, "  X-Custom  ", "  header-secret-marker  ");
             let ov = view.drawer_mcp_overrides(cx);
             assert_eq!(ov.url.as_deref(), Some("https://mcp.example.invalid/mcp"));
             assert_eq!(ov.authorization.as_deref(), Some("Bearer drawer-token"));
             assert_eq!(ov.cf_access_client_id.as_deref(), Some("cf-id-drawer"));
             // Whitespace-only counts as unset.
             assert_eq!(ov.cf_access_client_secret, None);
+            assert_eq!(
+                ov.extra_headers,
+                vec![("X-Custom".to_string(), "header-secret-marker".to_string())]
+            );
             // The helper only reads: applied config is touched only by 保存.
             assert_eq!(view.cfg_mcp.authorization, None);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn profile_save_toggle_off_never_writes_store_and_switch_clears_secrets(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::secret_store::SecretStore;
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        let memory = crate::secret_store::MemoryStore::new();
+        window.update(cx, |view, _, cx| {
+            view.secret_store = std::sync::Arc::new(memory.clone());
+            let persist = temp_settings_path("profile-toggle-off");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.extra_header_rows.clear();
+            view.use_keyring = false;
+            view.set_profile_name.update(cx, |i, cx| i.set_content("local".into(), cx));
+            view.set_mcp_url.update(cx, |i, cx| i.set_content("https://mcp.example.invalid/mcp".into(), cx));
+            view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer local-secret".into(), cx));
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-local-id".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("cf-local-secret".into(), cx));
+            view.set_api_key.update(cx, |i, cx| i.set_content("sk-local".into(), cx));
+            view.add_extra_header_row(cx, "X-Custom", "local-header-secret");
+
+            view.save_current_profile(cx);
+            // Toggle OFF: the store was never written.
+            assert!(memory.is_empty(), "toggle-off must not call store save");
+            assert_eq!(memory.load("local").unwrap(), None);
+            let p = view.settings_file.profile("local").expect("profile saved");
+            assert!(!p.use_keyring);
+            assert_eq!(p.extra_header_names, vec!["X-Custom".to_string()]);
+            let saved = std::fs::read_to_string(&persist).expect("settings written");
+            for secret in ["local-secret", "cf-local-id", "cf-local-secret", "sk-local", "local-header-secret"] {
+                assert!(!saved.contains(secret), "settings.json leaked {secret}: {saved}");
+            }
+
+            // Switching clears secret inputs (no keyring for this profile):
+            // header rows keep the name with an empty value.
+            view.switch_to_profile("local", cx);
+            assert_eq!(view.set_mcp_auth.read(cx).text(), "");
+            assert_eq!(view.set_cf_access_client_id.read(cx).text(), "");
+            assert_eq!(view.set_cf_access_client_secret.read(cx).text(), "");
+            assert_eq!(view.set_api_key.read(cx).text(), "");
+            assert_eq!(view.extra_header_rows.len(), 1);
+            assert_eq!(view.extra_header_rows[0].0.read(cx).text(), "X-Custom");
+            assert_eq!(view.extra_header_rows[0].1.read(cx).text(), "");
+            assert_eq!(view.set_mcp_url.read(cx).text(), "https://mcp.example.invalid/mcp");
+
+            let _ = std::fs::remove_file(&persist);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn credential_store_failure_degrades_gracefully(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            view.secret_store = std::sync::Arc::new(crate::secret_store::FailingStore);
+            let persist = temp_settings_path("profile-failing-store");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.extra_header_rows.clear();
+            view.use_keyring = true;
+            view.set_profile_name.update(cx, |i, cx| i.set_content("badstore".into(), cx));
+            view.set_mcp_url.update(cx, |i, cx| i.set_content("https://mcp.example.invalid/mcp".into(), cx));
+            view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer should-not-leak".into(), cx));
+
+            // Save: non-secret profile still saves, store error is shown.
+            view.save_current_profile(cx);
+            assert!(view.settings_file.profile("badstore").is_some(), "non-secret profile must still save");
+            let err = view.settings_error.clone().expect("store error shown in drawer");
+            assert!(err.contains("資格情報ストアにアクセスできません"), "err: {err}");
+            assert!(err.contains("failing-store"), "err: {err}");
+            assert!(!err.contains("should-not-leak"), "err leaked secret: {err}");
+            assert!(view.status.contains("資格情報ストアにアクセスできません"), "status: {}", view.status);
+
+            // Switch: load failure leaves cleared secrets, shows the message.
+            view.switch_to_profile("badstore", cx);
+            let err = view.settings_error.clone().expect("load error shown");
+            assert!(err.contains("資格情報ストアにアクセスできません"), "err: {err}");
+            assert_eq!(view.set_mcp_auth.read(cx).text(), "");
+            assert_eq!(view.set_mcp_url.read(cx).text(), "https://mcp.example.invalid/mcp");
+            assert_eq!(view.settings_file.active_profile.as_deref(), Some("badstore"));
+
+            let _ = std::fs::remove_file(&persist);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn apply_settings_validates_extra_headers(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            let persist = temp_settings_path("apply-extra-headers");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.extra_header_rows.clear();
+            view.settings_open = true;
+            view.add_extra_header_row(cx, "Authorization", "header-secret-marker");
+
+            // Reserved name: drawer stays open, nothing is applied, and
+            // the error names the header without leaking its value.
+            view.apply_settings(cx);
+            assert!(view.settings_open, "drawer must stay open on header error");
+            let err = view.settings_error.clone().expect("header error shown");
+            assert!(err.contains("Authorization"), "err: {err}");
+            assert!(!err.contains("header-secret-marker"), "err leaked value: {err}");
+            assert!(!view.status.contains("header-secret-marker"), "status leaked: {}", view.status);
+            assert!(view.cfg_mcp.extra_headers.is_empty());
+
+            // Fix the name: apply succeeds, headers are stored in the
+            // session config, and the value never reaches settings.json.
+            view.extra_header_rows[0].0.update(cx, |i, cx| i.set_content("X-Custom".into(), cx));
+            view.apply_settings(cx);
+            assert!(!view.settings_open);
+            assert_eq!(
+                view.cfg_mcp.extra_headers,
+                vec![("X-Custom".to_string(), "header-secret-marker".to_string())]
+            );
+            let saved = std::fs::read_to_string(&persist).expect("settings written");
+            assert!(!saved.contains("header-secret-marker"), "settings.json leaked header value: {saved}");
+
+            let _ = std::fs::remove_file(&persist);
         }).unwrap();
     }
 
@@ -2705,6 +3364,204 @@ mod tests {
         window.update(cx, |view, _, _| {
             assert!(matches!(&view.conn_test_result, Some(Err(e)) if e.contains("接続に失敗")));
             assert!(!view.conn_test_running);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn conn_test_with_invalid_extra_headers_shows_error_without_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            view.settings_open = true;
+            view.extra_header_rows.clear();
+            view.add_extra_header_row(cx, "Authorization", "header-secret-marker");
+
+            view.start_conn_test(cx);
+
+            // The test did not run: the validation error is shown instead.
+            assert!(!view.conn_test_running, "conn test must not run on invalid headers");
+            let result = view.conn_test_result.clone().expect("conn test result shown");
+            let err = result.expect_err("invalid headers must be an error result");
+            assert!(err.contains("Authorization"), "err: {err}");
+            assert!(!err.contains("header-secret-marker"), "err leaked value: {err}");
+            let settings_err = view.settings_error.clone().expect("drawer error shown");
+            assert!(settings_err.contains("Authorization"), "err: {settings_err}");
+            assert!(!settings_err.contains("header-secret-marker"), "err leaked value: {settings_err}");
+            assert!(!view.status.contains("header-secret-marker"), "status leaked: {}", view.status);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn delete_non_keyring_profile_does_not_touch_failing_store(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            // A store whose every operation fails: if delete were
+            // called, a credential-store error would be shown.
+            view.secret_store = std::sync::Arc::new(crate::secret_store::FailingStore);
+            let persist = temp_settings_path("delete-nonkeyring-failing");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.settings_file
+                .upsert_profile(crate::profiles::Profile {
+                    name: "local".into(),
+                    mcp_url: Some("https://mcp.example.invalid/mcp".into()),
+                    api_base: None,
+                    model: None,
+                    tz_offset_hours: None,
+                    extra_header_names: vec![],
+                    use_keyring: false,
+                })
+                .unwrap();
+            view.settings_file.active_profile = Some("local".into());
+            view.settings_error = None;
+            view.status = "before".into();
+
+            view.delete_profile_by_name("local", cx);
+
+            assert!(view.settings_file.profile("local").is_none());
+            assert_eq!(view.settings_file.active_profile, None);
+            assert_eq!(view.settings_error, None, "non-keyring delete must not show a store error");
+            assert!(!view.status.contains("資格情報ストア"), "status: {}", view.status);
+            let saved = std::fs::read_to_string(&persist).expect("settings written");
+            assert!(!saved.contains("\"local\""), "profile must be deleted from file: {saved}");
+
+            let _ = std::fs::remove_file(&persist);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn delete_non_keyring_profile_leaves_memory_store_untouched(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::secret_store::SecretStore;
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        let memory = crate::secret_store::MemoryStore::new();
+        let secrets = crate::secret_store::ProfileSecrets {
+            mcp_authorization: Some("Bearer untouched-marker".into()),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            api_key: None,
+            extra_header_values: std::collections::BTreeMap::new(),
+        };
+        memory.save("local", &secrets).unwrap();
+        window.update(cx, |view, _, cx| {
+            view.secret_store = std::sync::Arc::new(memory.clone());
+            let persist = temp_settings_path("delete-nonkeyring-memory");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.settings_file
+                .upsert_profile(crate::profiles::Profile {
+                    name: "local".into(),
+                    mcp_url: Some("https://mcp.example.invalid/mcp".into()),
+                    api_base: None,
+                    model: None,
+                    tz_offset_hours: None,
+                    extra_header_names: vec![],
+                    use_keyring: false,
+                })
+                .unwrap();
+            view.settings_error = None;
+
+            view.delete_profile_by_name("local", cx);
+
+            assert!(view.settings_file.profile("local").is_none());
+            assert_eq!(view.settings_error, None);
+            // The store was never touched: delete was not called.
+            assert_eq!(memory.load("local").unwrap(), Some(secrets));
+
+            let _ = std::fs::remove_file(&persist);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn save_toggle_off_after_keyring_profile_deletes_store_entry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::secret_store::SecretStore;
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        let memory = crate::secret_store::MemoryStore::new();
+        window.update(cx, |view, _, cx| {
+            view.secret_store = std::sync::Arc::new(memory.clone());
+            let persist = temp_settings_path("toggle-off-deletes-entry");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.extra_header_rows.clear();
+            view.set_profile_name.update(cx, |i, cx| i.set_content("work".into(), cx));
+            view.set_mcp_url.update(cx, |i, cx| i.set_content("https://mcp.example.invalid/mcp".into(), cx));
+            view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer toggle-secret-marker".into(), cx));
+
+            // Toggle ON: secrets go to the (memory) store.
+            view.use_keyring = true;
+            view.save_current_profile(cx);
+            assert_eq!(view.settings_error, None, "status: {}", view.status);
+            assert!(view.settings_file.profile("work").unwrap().use_keyring);
+            assert!(memory.load("work").unwrap().is_some(), "secrets saved to store");
+
+            // Toggle OFF + save again: the stale store entry is deleted.
+            view.use_keyring = false;
+            view.save_current_profile(cx);
+            assert_eq!(view.settings_error, None, "status: {}", view.status);
+            let p = view.settings_file.profile("work").expect("profile still saved");
+            assert!(!p.use_keyring);
+            assert_eq!(memory.load("work").unwrap(), None, "stale store entry must be deleted");
+            assert!(view.status.contains("保存しました"), "status: {}", view.status);
+
+            let saved = std::fs::read_to_string(&persist).expect("settings written");
+            assert!(saved.contains("\"work\""), "saved: {saved}");
+            assert!(!saved.contains("toggle-secret-marker"), "settings.json leaked secret: {saved}");
+
+            let _ = std::fs::remove_file(&persist);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn save_toggle_off_after_keyring_profile_delete_failure_still_saves_profile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            view.secret_store = std::sync::Arc::new(crate::secret_store::FailingStore);
+            let persist = temp_settings_path("toggle-off-delete-fails");
+            view.persist_path = Some(persist.clone());
+            view.settings_file = crate::profiles::SettingsFile::default();
+            view.extra_header_rows.clear();
+            view.use_keyring = false;
+            view.set_profile_name.update(cx, |i, cx| i.set_content("fresh".into(), cx));
+            view.set_mcp_url.update(cx, |i, cx| i.set_content("https://mcp.example.invalid/mcp".into(), cx));
+            view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer fresh-secret-marker".into(), cx));
+
+            // Control: a brand-new profile saved with the toggle OFF
+            // never used the store, so no delete is attempted.
+            view.save_current_profile(cx);
+            assert_eq!(view.settings_error, None, "status: {}", view.status);
+            assert!(!view.settings_file.profile("fresh").unwrap().use_keyring);
+
+            // Simulate that the saved profile previously used the store,
+            // then save it again with the toggle OFF: deletion is
+            // attempted, fails, but the profile is still saved.
+            view.settings_file
+                .profiles
+                .iter_mut()
+                .find(|p| p.name == "fresh")
+                .unwrap()
+                .use_keyring = true;
+            view.save_current_profile(cx);
+
+            let p = view.settings_file.profile("fresh").expect("profile still saved");
+            assert!(!p.use_keyring);
+            let err = view.settings_error.clone().expect("store delete error shown");
+            assert!(err.contains("資格情報ストアにアクセスできません"), "err: {err}");
+            assert!(err.contains("failing-store"), "err: {err}");
+            assert!(!err.contains("fresh-secret-marker"), "err leaked secret: {err}");
+            assert!(view.status.contains("資格情報ストアにアクセスできません"), "status: {}", view.status);
+            let saved = std::fs::read_to_string(&persist).expect("settings written");
+            assert!(saved.contains("\"fresh\""), "profile must be persisted: {saved}");
+            assert!(!saved.contains("fresh-secret-marker"), "settings.json leaked secret: {saved}");
+
+            let _ = std::fs::remove_file(&persist);
         }).unwrap();
     }
 }

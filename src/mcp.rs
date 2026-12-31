@@ -15,6 +15,20 @@
 //! [`classify_http_failure`] / [`classify_transport_error`]) instead of
 //! dumping the response body: redirects are not followed, so a Cloudflare
 //! Access login redirect (302) is observable as an auth error.
+//!
+//! Generic extra request headers can be supplied via the
+//! `SPLUNK_GPUI_MCP_EXTRA_HEADERS` env var or the settings drawer
+//! ([`McpOverrides::extra_headers`]). Env format: if the trimmed value
+//! starts with `{`, it is a JSON object of string values, e.g.
+//! `{"X-Foo":"bar"}`; otherwise it is newline-separated `Name: value`
+//! lines (split at the FIRST `:`; name and value are trimmed; blank
+//! lines and lines starting with `#` are ignored), e.g.
+//! `X-Foo: bar`. Header names must be RFC 7230 tokens and must not be
+//! reserved names (Authorization, Content-Type, …); values must not
+//! contain CR/LF/NUL or other control chars except tab, and must not
+//! be empty. Extra header values are secrets: they are never logged,
+//! persisted to settings.json, or included in error messages (see
+//! [`redact_credentials`]).
 
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -122,6 +136,9 @@ pub struct Config {
     /// Cloudflare Access client secret (`CF-Access-Client-Secret` header),
     /// if any. Credential: never logged, persisted, or included in errors.
     pub cf_access_client_secret: Option<String>,
+    /// Generic extra request headers sent on every request. Values are
+    /// secrets: never logged or included in error messages.
+    pub extra_headers: Vec<(String, String)>,
 }
 
 /// Session-scoped MCP connection overrides (e.g. from the settings UI).
@@ -132,6 +149,10 @@ pub struct McpOverrides {
     pub authorization: Option<String>,
     pub cf_access_client_id: Option<String>,
     pub cf_access_client_secret: Option<String>,
+    /// Extra request headers (settings drawer). Merged per name
+    /// (case-insensitive) on top of the env-var headers: a same-name
+    /// override replaces the env entry, new names are appended.
+    pub extra_headers: Vec<(String, String)>,
 }
 
 fn trimmed_nonempty(v: &str) -> Option<String> {
@@ -147,10 +168,170 @@ fn env_trimmed(name: &str) -> Option<String> {
     std::env::var(name).ok().and_then(|s| trimmed_nonempty(&s))
 }
 
+/// Header names that must not be supplied as generic extra headers
+/// (compared case-insensitively). These are managed by dedicated
+/// fields / sent by the client itself; the CF-Access pair keeps its
+/// dedicated fields and pair rule unchanged.
+const RESERVED_HEADER_NAMES: &[&str] = &[
+    "Authorization",
+    "Content-Type",
+    "Accept",
+    "Mcp-Session-Id",
+    "User-Agent",
+    "Host",
+    "Content-Length",
+    "Transfer-Encoding",
+    "Connection",
+    "CF-Access-Client-Id",
+    "CF-Access-Client-Secret",
+];
+
+fn is_reserved_header_name(name: &str) -> bool {
+    RESERVED_HEADER_NAMES.iter().any(|r| r.eq_ignore_ascii_case(name))
+}
+
+fn is_header_token_char(b: u8) -> bool {
+    // RFC 7230 `tchar`: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+    // "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+    matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+        || b.is_ascii_alphanumeric()
+}
+
+/// Validate a generic extra header name. The name is trimmed first; it
+/// must be non-empty, consist only of RFC 7230 token chars, and not be
+/// a reserved name (case-insensitive). The error message is Japanese
+/// and contains at most the header name, never a value.
+pub fn validate_header_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("ヘッダー名が空です".to_string());
+    }
+    if is_reserved_header_name(name) {
+        return Err(format!("ヘッダー名 {name} は予約されているため使用できません"));
+    }
+    if !name.bytes().all(is_header_token_char) {
+        return Err(format!("ヘッダー名 {name} が不正です"));
+    }
+    Ok(())
+}
+
+/// Validate a generic extra header value for header `name`. Values
+/// must be non-empty (after trimming) and contain no CR, LF, NUL or
+/// other control chars except tab. The error message is Japanese and
+/// contains the header name but NEVER the value.
+pub fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(format!("ヘッダー {name} の値が空です"));
+    }
+    if value.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(format!("ヘッダー {name} の値が不正です"));
+    }
+    Ok(())
+}
+
+/// Validate a list of extra headers: trim names/values, validate each
+/// name/value, and reject duplicate names (case-insensitive). Returns
+/// the normalized (trimmed) list. Errors never contain values.
+pub fn validate_extra_headers(
+    headers: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        let name = name.trim().to_string();
+        let value = value.trim().to_string();
+        validate_header_name(&name)?;
+        validate_header_value(&name, &value)?;
+        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            return Err(format!("ヘッダー名 {name} が重複しています"));
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+/// Parse generic extra headers from `SPLUNK_GPUI_MCP_EXTRA_HEADERS`
+/// (or a settings-drawer-free string in the same format).
+///
+/// Format: if the trimmed value starts with `{`, it is a JSON object
+/// of string values, e.g. `{"X-Foo":"bar"}`; otherwise it is
+/// newline-separated `Name: value` lines (split at the FIRST `:`;
+/// name and value trimmed; blank lines and lines starting with `#`
+/// ignored). An empty/whitespace-only value yields no headers.
+/// Errors are Japanese and never contain header values.
+pub fn parse_extra_headers(s: &str) -> Result<Vec<(String, String)>, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed)
+            .map_err(|_| "追加ヘッダーのJSON形式が不正です".to_string())?;
+        let Some(obj) = v.as_object() else {
+            return Err("追加ヘッダーのJSON形式が不正です".to_string());
+        };
+        let mut raw: Vec<(String, String)> = Vec::with_capacity(obj.len());
+        for (name, value) in obj {
+            match value.as_str() {
+                Some(v) => raw.push((name.clone(), v.to_string())),
+                None => {
+                    return Err(format!(
+                        "ヘッダー {} の値が文字列ではありません",
+                        name.trim()
+                    ))
+                }
+            }
+        }
+        return validate_extra_headers(&raw);
+    }
+    let mut raw: Vec<(String, String)> = Vec::new();
+    for line in s.lines() {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(colon) = line.find(':') else {
+            // Do not echo the line: it might be a secret pasted by mistake.
+            return Err("追加ヘッダーの形式が不正です（'名前: 値' 形式で指定してください）".to_string());
+        };
+        raw.push((
+            line[..colon].trim().to_string(),
+            line[colon + 1..].trim().to_string(),
+        ));
+    }
+    validate_extra_headers(&raw)
+}
+
+/// Parse the env-var value for extra headers. Invalid input is dropped
+/// (empty headers) and the error is returned alongside, never panics.
+fn parse_env_extra_headers(raw: Option<&str>) -> (Vec<(String, String)>, Option<String>) {
+    match raw {
+        None => (Vec::new(), None),
+        Some(s) if s.trim().is_empty() => (Vec::new(), None),
+        Some(s) => match parse_extra_headers(s) {
+            Ok(h) => (h, None),
+            Err(e) => (Vec::new(), Some(e)),
+        },
+    }
+}
+
+fn env_extra_headers() -> (Vec<(String, String)>, Option<String>) {
+    parse_env_extra_headers(std::env::var("SPLUNK_GPUI_MCP_EXTRA_HEADERS").ok().as_deref())
+}
+
+/// Error from parsing `SPLUNK_GPUI_MCP_EXTRA_HEADERS`, if any. The env
+/// config drops invalid headers instead of panicking; the settings UI
+/// can surface this message. The message never contains header values.
+pub fn env_extra_headers_error() -> Option<String> {
+    env_extra_headers().1
+}
+
 /// Base config from environment variables (`SPLUNK_GPUI_MCP_URL`,
 /// `SPLUNK_GPUI_MCP_TOKEN`, `SPLUNK_GPUI_CF_ACCESS_CLIENT_ID`,
-/// `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET`). A bare token is sent as
-/// `Bearer <token>`.
+/// `SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET`,
+/// `SPLUNK_GPUI_MCP_EXTRA_HEADERS`). A bare token is sent as
+/// `Bearer <token>`. Invalid extra headers are dropped (see
+/// [`env_extra_headers_error`]); this never panics.
 pub fn env_config() -> Config {
     let url = std::env::var("SPLUNK_GPUI_MCP_URL").unwrap_or_default();
     let authorization = std::env::var("SPLUNK_GPUI_MCP_TOKEN").ok()
@@ -161,6 +342,7 @@ pub fn env_config() -> Config {
         authorization,
         cf_access_client_id: env_trimmed("SPLUNK_GPUI_CF_ACCESS_CLIENT_ID"),
         cf_access_client_secret: env_trimmed("SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET"),
+        extra_headers: env_extra_headers().0,
     }
 }
 
@@ -252,11 +434,33 @@ fn apply_overrides(mut cfg: Config, ov: &McpOverrides) -> Config {
     if let Some(secret) = ov.cf_access_client_secret.as_deref().and_then(trimmed_nonempty) {
         cfg.cf_access_client_secret = Some(secret);
     }
+    // Extra headers: merge per name (case-insensitive) — env headers are
+    // the base, override headers replace same-name entries (in place)
+    // and append new ones. Names/values are trimmed; empty entries are
+    // skipped here because validation happens upstream (env parsing
+    // and the settings drawer).
+    for (name, value) in &ov.extra_headers {
+        let name = name.trim().to_string();
+        let value = value.trim().to_string();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        match cfg.extra_headers.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            Some(existing) => *existing = (name, value),
+            None => cfg.extra_headers.push((name, value)),
+        }
+    }
     cfg
 }
 
 /// Effective MCP config: environment base with session overrides on top.
 pub fn load_config_with(ov: &McpOverrides) -> Result<Config, String> {
+    // Defence in depth: the settings drawer validates extra headers
+    // before storing them, but a programmatic override must not reach
+    // the HTTP layer with an invalid name/value either.
+    if !ov.extra_headers.is_empty() {
+        validate_extra_headers(&ov.extra_headers)?;
+    }
     let cfg = apply_overrides(env_config(), ov);
     if cfg.url.is_empty() {
         return Err("MCP URL未設定（設定画面か環境変数 SPLUNK_GPUI_MCP_URL で指定してください）".into());
@@ -433,6 +637,13 @@ fn redact_credentials(msg: String, cfg: &Config) -> String {
             secrets.push(v.to_string());
         }
     }
+    // Extra header values are secrets too: scrub them from any error
+    // text (e.g. a server echoing a request header back in a body).
+    for (_, value) in &cfg.extra_headers {
+        if let Some(v) = trimmed_nonempty(value) {
+            secrets.push(v);
+        }
+    }
     secrets.sort_by(|a, b| b.len().cmp(&a.len()));
     let mut out = msg;
     for s in secrets {
@@ -498,6 +709,12 @@ impl Client {
         // `cf_access_headers`); with exactly one set, neither is sent.
         for (name, value) in cf_access_headers(&self.cfg) {
             req = req.header(name, value);
+        }
+        // Generic extra headers go on every request too (after the
+        // CF-Access headers, before Mcp-Session-Id). Their values are
+        // secrets: never logged or echoed into errors.
+        for (name, value) in &self.cfg.extra_headers {
+            req = req.header(name.as_str(), value.as_str());
         }
         if let Some(sid) = &self.session_id {
             req = req.header("Mcp-Session-Id", sid.as_str());
@@ -1175,6 +1392,7 @@ mod tests {
             authorization: Some("Bearer tok".into()),
             cf_access_client_id: Some("cf-id".into()),
             cf_access_client_secret: Some("cf-secret".into()),
+            extra_headers: Vec::new(),
         };
         assert_eq!(
             cf_access_headers(&both),
@@ -1244,6 +1462,7 @@ mod tests {
             authorization: Some("Bearer env-token".into()),
             cf_access_client_id: Some("env-id".into()),
             cf_access_client_secret: Some("env-secret".into()),
+            extra_headers: Vec::new(),
         };
 
         // No overrides: environment base is kept untouched.
@@ -1260,6 +1479,7 @@ mod tests {
                 authorization: Some("ui-token".into()),
                 cf_access_client_id: Some(" ui-id ".into()),
                 cf_access_client_secret: Some("ui-secret".into()),
+                extra_headers: Vec::new(),
             },
         );
         assert_eq!(replaced.url, "https://ui.example.invalid/mcp");
@@ -1275,6 +1495,7 @@ mod tests {
                 authorization: Some("".into()),
                 cf_access_client_id: Some("".into()),
                 cf_access_client_secret: Some("  ".into()),
+                extra_headers: Vec::new(),
             },
         );
         assert_eq!(blank.url, base.url);
@@ -1466,6 +1687,209 @@ mod tests {
         let agent = build_agent();
         assert_eq!(agent.config().max_redirects(), 0);
         assert!(!agent.config().http_status_as_error());
+    }
+
+    fn hs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn parse_extra_headers_newline_format() {
+        // Basic lines, trimming, and first-colon split (value keeps ':'/URLs).
+        let got = parse_extra_headers("X-Foo: bar\nX-Url: https://example.invalid:8443/a:b").unwrap();
+        assert_eq!(got, hs(&[("X-Foo", "bar"), ("X-Url", "https://example.invalid:8443/a:b")]));
+        let got = parse_extra_headers("  X-Foo  :   spaced value  ").unwrap();
+        assert_eq!(got, hs(&[("X-Foo", "spaced value")]));
+        // Empty / whitespace / comments-only inputs yield no headers.
+        assert_eq!(parse_extra_headers("").unwrap(), Vec::<(String, String)>::new());
+        assert_eq!(parse_extra_headers("  \n\n  ").unwrap(), Vec::<(String, String)>::new());
+        assert_eq!(parse_extra_headers("# just a comment\n\n# another").unwrap(), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn parse_extra_headers_comments_blanks_and_tab_value() {
+        let src = "# heading\n\nX-Foo: bar\n   # indented comment\nX-Tab: a\tb\n";
+        let got = parse_extra_headers(src).unwrap();
+        assert_eq!(got, hs(&[("X-Foo", "bar"), ("X-Tab", "a\tb")]));
+    }
+
+    #[test]
+    fn parse_extra_headers_json_format() {
+        let got = parse_extra_headers(r#"{"X-Foo":"bar","X-Baz":"qux"}"#).unwrap();
+        // serde_json without preserve_order sorts keys; compare as a set.
+        let mut sorted = got.clone();
+        sorted.sort();
+        assert_eq!(sorted, hs(&[("X-Baz", "qux"), ("X-Foo", "bar")]));
+        // Leading whitespace before '{' still selects JSON, values may contain ':'.
+        let got = parse_extra_headers(r#"  {"X-Url":"https://example.invalid/a:b"}  "#).unwrap();
+        assert_eq!(got, hs(&[("X-Url", "https://example.invalid/a:b")]));
+        assert_eq!(parse_extra_headers("{}").unwrap(), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn parse_extra_headers_invalid_json_errors_hide_values() {
+        let err = parse_extra_headers(r#"{"X-Foo":"secret-marker",}"#).unwrap_err();
+        assert!(err.contains("不正"), "err: {err}");
+        assert!(!err.contains("secret-marker"), "err leaked value: {err}");
+        let err = parse_extra_headers("{not json secret-marker").unwrap_err();
+        assert!(!err.contains("secret-marker"), "err leaked value: {err}");
+    }
+
+    #[test]
+    fn parse_extra_headers_non_string_json_values() {
+        for src in [r#"{"X-Foo":123}"#, r#"{"X-Foo":true}"#, r#"{"X-Foo":null}"#, r#"{"X-Foo":["a"]}"#, r#"{"X-Foo":{"a":1}}"#] {
+            let err = parse_extra_headers(src).unwrap_err();
+            assert!(err.contains("X-Foo"), "err: {err} for {src}");
+            assert!(err.contains("文字列"), "err: {err} for {src}");
+        }
+        let err = parse_extra_headers(r#"{"X-Foo":12345}"#).unwrap_err();
+        assert!(!err.contains("12345"), "err leaked value: {err}");
+    }
+
+    #[test]
+    fn validate_header_name_cases() {
+        assert!(validate_header_name("X-Foo").is_ok());
+        assert!(validate_header_name("x_custom-1.2~a|b").is_ok());
+        // All RFC 7230 tchar punctuation is allowed.
+        assert!(validate_header_name("!#$%&'*+-.^_`|~").is_ok());
+        // Trimmed before validation.
+        assert!(validate_header_name("  X-Foo  ").is_ok());
+        for bad in ["", "   ", "Bad Name", "X Foo", "X\tFoo", "X-日本", "X/Foo", "X:Foo", "(X)", "日本語"] {
+            assert!(validate_header_name(bad).is_err(), "expected err for {bad:?}");
+        }
+        // The same failures surface through parsing (both formats).
+        assert!(parse_extra_headers("Bad Name: v").is_err());
+        assert!(parse_extra_headers(": v").is_err());
+        assert!(parse_extra_headers("X-日本: v").is_err());
+        assert!(parse_extra_headers(r#"{"Bad Name":"v"}"#).is_err());
+    }
+
+    #[test]
+    fn reserved_header_names_rejected_case_insensitively() {
+        for name in ["Authorization", "authorization", "AUTHORIZATION", "Content-Type", "content-type", "Accept", "accept", "Mcp-Session-Id", "mcp-session-id", "MCP-SESSION-ID", "User-Agent", "user-agent", "Host", "host", "Content-Length", "content-length", "Transfer-Encoding", "Connection", "connection", "CF-Access-Client-Id", "cf-access-client-id", "CF-ACCESS-CLIENT-ID", "CF-Access-Client-Secret", "cf-access-client-secret"] {
+            assert!(validate_header_name(name).is_err(), "reserved must fail: {name}");
+            assert!(parse_extra_headers(&format!("{name}: some-value")).is_err(), "reserved must fail in parse: {name}");
+        }
+        assert!(parse_extra_headers(r#"{"authorization":"x"}"#).is_err());
+        // Error may contain the NAME but never the value.
+        let err = parse_extra_headers("Authorization: bearer-secret-marker").unwrap_err();
+        assert!(err.contains("Authorization"), "err: {err}");
+        assert!(!err.contains("bearer-secret-marker"), "err leaked value: {err}");
+    }
+
+    #[test]
+    fn parse_extra_headers_rejects_bad_values() {
+        // Empty values (both formats).
+        assert!(parse_extra_headers("X-Foo:").is_err());
+        assert!(parse_extra_headers("X-Foo:   ").is_err());
+        assert!(parse_extra_headers(r#"{"X-Foo":""}"#).is_err());
+        assert!(parse_extra_headers(r#"{"X-Foo":"   "}"#).is_err());
+        // CR / LF / NUL / other control chars (via JSON escapes).
+        for src in [r#"{"X-Foo":"a\nb-secret"}"#, r#"{"X-Foo":"a\rb"}"#, r#"{"X-Foo":"a\u0000b"}"#, r#"{"X-Foo":"a\u0001b"}"#, r#"{"X-Foo":"a\u007fb"}"#] {
+            assert!(parse_extra_headers(src).is_err(), "expected err for {src:?}");
+        }
+        let err = parse_extra_headers(r#"{"X-Foo":"line1\nb-secret-marker"}"#).unwrap_err();
+        assert!(!err.contains("b-secret-marker"), "err leaked value: {err}");
+        assert!(!err.contains("line1"), "err leaked value: {err}");
+        // Tab inside a value is allowed.
+        assert_eq!(parse_extra_headers("X-Foo: a\tb").unwrap(), hs(&[("X-Foo", "a\tb")]));
+        // validate_header_value directly.
+        assert!(validate_header_value("X-Foo", "ok").is_ok());
+        assert!(validate_header_value("X-Foo", "").is_err());
+        assert!(validate_header_value("X-Foo", "a\rb").is_err());
+        assert!(validate_header_value("X-Foo", "a\0b").is_err());
+    }
+
+    #[test]
+    fn parse_extra_headers_rejects_duplicates_and_missing_colon() {
+        let err = parse_extra_headers("X-Foo: one\nx-foo: two-secret").unwrap_err();
+        assert!(err.contains("重複"), "err: {err}");
+        assert!(!err.contains("two-secret"), "err leaked value: {err}");
+        assert!(parse_extra_headers(r#"{"X-Foo":"1","x-foo":"2"}"#).is_err());
+        assert!(validate_extra_headers(&hs(&[("X-A", "1"), ("x-a", "2")])).is_err());
+        // Line without ':' is an error and the line content is not echoed.
+        let err = parse_extra_headers("just-a-secret-no-colon").unwrap_err();
+        assert!(!err.contains("just-a-secret-no-colon"), "err leaked line: {err}");
+        let err = parse_extra_headers("X-Foo: ok\nno-colon-secret-here").unwrap_err();
+        assert!(!err.contains("no-colon-secret-here"), "err leaked line: {err}");
+    }
+
+    #[test]
+    fn validate_extra_headers_trims() {
+        let got = validate_extra_headers(&hs(&[("  X-Foo ", "  bar  ")])).unwrap();
+        assert_eq!(got, hs(&[("X-Foo", "bar")]));
+    }
+
+    #[test]
+    fn env_extra_headers_parse_drops_invalid() {
+        assert_eq!(parse_env_extra_headers(None), (Vec::new(), None));
+        assert_eq!(parse_env_extra_headers(Some("   ")), (Vec::new(), None));
+        assert_eq!(parse_env_extra_headers(Some("X-Foo: bar")), (hs(&[("X-Foo", "bar")]), None));
+        let (headers, err) = parse_env_extra_headers(Some("Authorization: secret-marker"));
+        assert!(headers.is_empty());
+        let err = err.expect("invalid env headers must surface an error");
+        assert!(!err.contains("secret-marker"), "err leaked value: {err}");
+        let (headers, err) = parse_env_extra_headers(Some("{invalid secret-marker"));
+        assert!(headers.is_empty());
+        assert!(err.is_some());
+    }
+
+    #[test]
+    fn apply_overrides_merges_extra_headers_case_insensitively() {
+        let base = Config {
+            extra_headers: hs(&[("X-Foo", "env-foo"), ("X-Bar", "env-bar")]),
+            ..Config::default()
+        };
+        // No overrides: env headers kept.
+        let kept = apply_overrides(base.clone(), &McpOverrides::default());
+        assert_eq!(kept.extra_headers, base.extra_headers);
+        // Same-name (different case) replaces in place; new names append.
+        let merged = apply_overrides(
+            base.clone(),
+            &McpOverrides {
+                extra_headers: hs(&[("x-foo", "ui-foo"), ("X-New", "ui-new")]),
+                ..McpOverrides::default()
+            },
+        );
+        assert_eq!(
+            merged.extra_headers,
+            hs(&[("x-foo", "ui-foo"), ("X-Bar", "env-bar"), ("X-New", "ui-new")])
+        );
+        // Overrides alone (empty base) are appended in order.
+        let only = apply_overrides(
+            Config::default(),
+            &McpOverrides {
+                extra_headers: hs(&[("X-A", "1"), ("X-B", "2")]),
+                ..McpOverrides::default()
+            },
+        );
+        assert_eq!(only.extra_headers, hs(&[("X-A", "1"), ("X-B", "2")]));
+    }
+
+    #[test]
+    fn redact_credentials_scrubs_extra_header_values() {
+        let cfg = Config {
+            extra_headers: hs(&[("X-Api-Key", "extra-secret-marker"), ("X-Other", "other-marker")]),
+            ..Config::default()
+        };
+        let out = redact_credentials("echoed extra-secret-marker and other-marker ok".into(), &cfg);
+        assert!(!out.contains("extra-secret-marker"), "out: {out}");
+        assert!(!out.contains("other-marker"), "out: {out}");
+        assert!(out.contains("***"), "out: {out}");
+    }
+
+    #[test]
+    fn load_config_with_rejects_invalid_override_headers_without_leaking() {
+        let ov = McpOverrides {
+            url: Some("https://mcp.example.invalid/mcp".into()),
+            extra_headers: hs(&[("Authorization", "override-secret-marker")]),
+            ..McpOverrides::default()
+        };
+        let err = match load_config_with(&ov) {
+            Ok(_) => panic!("reserved override header must be rejected"),
+            Err(e) => e,
+        };
+        assert!(!err.contains("override-secret-marker"), "err leaked value: {err}");
     }
 
     #[test]
