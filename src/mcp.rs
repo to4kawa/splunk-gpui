@@ -28,6 +28,79 @@ const HTTP_TIMEOUT_SECS: u64 = 180;
 pub const CF_ACCESS_PAIR_WARNING: &str =
     "CF-Access-Client-Id と Secret は両方設定してください";
 
+/// Tools the search flow depends on; checked via `tools/list` before the
+/// first search and by the connection test.
+pub const REQUIRED_TOOLS: [&str; 4] = [
+    "splunk_run_query",
+    "splunk_submit_query",
+    "splunk_get_query_results",
+    "splunk_cancel_query",
+];
+
+/// Extract tool names from a `tools/list` result
+/// (`result["tools"][*]["name"]`). Malformed entries are ignored.
+pub fn tool_names_from_list(result: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(tools) = result.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// [`REQUIRED_TOOLS`] entries not present in `names`, in REQUIRED_TOOLS order.
+pub fn missing_required_tools(names: &[String]) -> Vec<&'static str> {
+    REQUIRED_TOOLS
+        .iter()
+        .copied()
+        .filter(|required| !names.iter().any(|n| n == required))
+        .collect()
+}
+
+/// Japanese warning listing the missing required tools, or `None` when
+/// `missing` is empty.
+pub fn missing_tools_warning(missing: &[&str]) -> Option<String> {
+    if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "⚠ MCPサーバーに必要なツールがありません: {}（検索が失敗する可能性があります）",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Server identity from the `initialize` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+    pub protocol_version: String,
+}
+
+/// Parse [`ServerInfo`] from an `initialize` result (`serverInfo.name`,
+/// `serverInfo.version`, `protocolVersion`); missing/empty fields fall
+/// back to `"?"`.
+pub fn parse_server_info(result: &Value) -> ServerInfo {
+    let field = |v: Option<&Value>| -> String {
+        let s = v.and_then(Value::as_str).unwrap_or("").trim();
+        if s.is_empty() {
+            "?".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let server_info = result.get("serverInfo");
+    ServerInfo {
+        name: field(server_info.and_then(|si| si.get("name"))),
+        version: field(server_info.and_then(|si| si.get("version"))),
+        protocol_version: field(result.get("protocolVersion")),
+    }
+}
+
 /// Cloudflare Access login redirect / HTML login page.
 const CF_ACCESS_AUTH_REQUIRED: &str =
     "Cloudflare Access の認証が必要です（CF-Access-Client-Id / Secret を確認してください）";
@@ -374,6 +447,8 @@ pub struct Client {
     session_id: Option<String>,
     next_id: i64,
     initialized: bool,
+    server_info: Option<ServerInfo>,
+    tools_checked: bool,
 }
 
 impl Client {
@@ -392,6 +467,8 @@ impl Client {
             session_id: None,
             next_id: 1,
             initialized: false,
+            server_info: None,
+            tools_checked: false,
         }
     }
 
@@ -498,6 +575,26 @@ impl Client {
         }
         Ok(extract_tool_value(&result))
     }
+
+    /// List all tool names via `tools/list`, following `nextCursor`
+    /// pagination (capped at 20 pages).
+    pub fn list_tools(&mut self) -> Result<Vec<String>, String> {
+        let mut names = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let result = self.request("tools/list", params)?;
+            names.extend(tool_names_from_list(&result));
+            match result.get("nextCursor").and_then(Value::as_str) {
+                Some(c) if !c.is_empty() => cursor = Some(c.to_string()),
+                _ => break,
+            }
+        }
+        Ok(names)
+    }
 }
 
 fn is_transient_error(e: &str) -> bool {
@@ -566,6 +663,9 @@ pub struct Outcome {
     pub fields: Vec<Value>,
     /// timechart counts (`| timechart span=5m count`).
     pub timeline: Vec<u32>,
+    /// Non-fatal warning from the pre-search tools check (missing
+    /// required tools); shown in the status line. `None` otherwise.
+    pub warning: Option<String>,
 }
 
 /// Base search portion of an SPL: everything before the first top-level
@@ -788,19 +888,88 @@ pub fn run_all_with(
 
 fn ensure_initialized(client: &mut Client) -> Result<(), String> {
     if !client.initialized {
-        client.request("initialize", json!({
+        let result = client.request("initialize", json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {"name": "splunk-gpui", "version": "0.1.0"},
         }))?;
+        client.server_info = Some(parse_server_info(&result));
         client.notify("notifications/initialized")?;
         client.initialized = true;
     }
     Ok(())
 }
 
+/// Result of [`test_connection`]: the server identity from `initialize`,
+/// any missing required tools, and a `tools/list` failure (which does
+/// not fail the whole test).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnTestReport {
+    pub server: ServerInfo,
+    pub missing_tools: Vec<&'static str>,
+    pub tools_error: Option<String>,
+}
+
+impl ConnTestReport {
+    /// One-line (plus optional warning/error line) Japanese summary:
+    /// `接続OK: <name> <version> (protocol <protocolVersion>)`, then the
+    /// missing-tool warning, or `tools/list 失敗: <err>` when set.
+    pub fn summary(&self) -> String {
+        let mut out = format!(
+            "接続OK: {} {} (protocol {})",
+            self.server.name, self.server.version, self.server.protocol_version
+        );
+        if let Some(err) = &self.tools_error {
+            out.push_str(&format!("\ntools/list 失敗: {err}"));
+        } else if let Some(warning) = missing_tools_warning(&self.missing_tools) {
+            out.push_str(&format!("\n{warning}"));
+        }
+        out
+    }
+}
+
+/// Test an MCP connection (blocking; call from a background thread):
+/// `initialize` (+ `notifications/initialized`) on a fresh client, then
+/// `tools/list`. Initialize/config errors propagate as the classified,
+/// redacted friendly errors [`Client::post`] produces; a `tools/list`
+/// failure is reported in [`ConnTestReport::tools_error`] instead.
+pub fn test_connection(ov: &McpOverrides) -> Result<ConnTestReport, String> {
+    let mut client = Client::with_overrides(ov)?;
+    ensure_initialized(&mut client)?;
+    let server = client.server_info.clone().unwrap_or(ServerInfo {
+        name: "?".to_string(),
+        version: "?".to_string(),
+        protocol_version: "?".to_string(),
+    });
+    match client.list_tools() {
+        Ok(names) => Ok(ConnTestReport {
+            server,
+            missing_tools: missing_required_tools(&names),
+            tools_error: None,
+        }),
+        Err(e) => Ok(ConnTestReport {
+            server,
+            missing_tools: Vec::new(),
+            tools_error: Some(e),
+        }),
+    }
+}
+
 fn run_all_inner(client: &mut Client, spl: &str, earliest: &str, latest: &str, span: &str, sid_slot: &SidSlot) -> Result<Outcome, String> {
     ensure_initialized(client)?;
+
+    // Once per session (the client is reused across runs): check that the
+    // server offers the required tools. A failure here never fails the
+    // search; missing tools only surface as a warning. The parallel
+    // fields/timeline clients below use fresh sessions and must not call
+    // tools/list.
+    let mut warning: Option<String> = None;
+    if !client.tools_checked {
+        client.tools_checked = true;
+        if let Ok(names) = client.list_tools() {
+            warning = missing_tools_warning(&missing_required_tools(&names));
+        }
+    }
 
     let args = |query: &str, row_limit: u64| {
         json!({
@@ -858,6 +1027,7 @@ fn run_all_inner(client: &mut Client, spl: &str, earliest: &str, latest: &str, s
         events,
         fields: rows_of(&fields),
         timeline,
+        warning,
     })
 }
 
@@ -1296,5 +1466,154 @@ mod tests {
         let agent = build_agent();
         assert_eq!(agent.config().max_redirects(), 0);
         assert!(!agent.config().http_status_as_error());
+    }
+
+    #[test]
+    fn tool_names_from_list_cases() {
+        let result = json!({
+            "tools": [
+                {"name": "splunk_run_query", "description": "run"},
+                {"name": "splunk_submit_query"},
+            ],
+            "nextCursor": null,
+        });
+        assert_eq!(
+            tool_names_from_list(&result),
+            vec!["splunk_run_query".to_string(), "splunk_submit_query".to_string()]
+        );
+        // Missing key / non-array / non-object result: no names.
+        assert!(tool_names_from_list(&json!({})).is_empty());
+        assert!(tool_names_from_list(&json!({"tools": "nope"})).is_empty());
+        assert!(tool_names_from_list(&Value::Null).is_empty());
+        // Malformed entries are ignored.
+        let malformed = json!({
+            "tools": [
+                {"name": "good"},
+                {"description": "no name"},
+                {"name": 42},
+                {"name": null},
+                "plain string",
+                7,
+                null,
+                {"name": "also_good"},
+            ],
+        });
+        assert_eq!(
+            tool_names_from_list(&malformed),
+            vec!["good".to_string(), "also_good".to_string()]
+        );
+    }
+
+    #[test]
+    fn missing_required_tools_cases() {
+        let all: Vec<String> = REQUIRED_TOOLS.iter().map(|s| s.to_string()).collect();
+        assert!(missing_required_tools(&all).is_empty());
+
+        // Some missing: exact list, in REQUIRED_TOOLS order (not input order).
+        let partial = vec![
+            "splunk_get_query_results".to_string(),
+            "splunk_run_query".to_string(),
+            "unrelated_tool".to_string(),
+        ];
+        assert_eq!(
+            missing_required_tools(&partial),
+            vec!["splunk_submit_query", "splunk_cancel_query"]
+        );
+
+        // Empty list: all four required tools are missing.
+        assert_eq!(missing_required_tools(&[]), REQUIRED_TOOLS.to_vec());
+    }
+
+    #[test]
+    fn missing_tools_warning_cases() {
+        assert_eq!(missing_tools_warning(&[]), None);
+
+        let missing = ["splunk_submit_query", "splunk_cancel_query"];
+        let warning = missing_tools_warning(&missing).expect("warning for missing tools");
+        for name in missing {
+            assert!(warning.contains(name), "warning must contain {name}: {warning}");
+        }
+        assert!(warning.contains("必要なツールがありません"), "warning: {warning}");
+
+        let single = missing_tools_warning(&["splunk_run_query"]).expect("single missing tool");
+        assert!(single.contains("splunk_run_query"), "warning: {single}");
+    }
+
+    #[test]
+    fn parse_server_info_cases() {
+        let full = json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "splunk-mcp-server", "version": "1.2.3"},
+        });
+        let info = parse_server_info(&full);
+        assert_eq!(info.name, "splunk-mcp-server");
+        assert_eq!(info.version, "1.2.3");
+        assert_eq!(info.protocol_version, "2025-03-26");
+
+        // Missing fields fall back to "?".
+        let partial = parse_server_info(&json!({"serverInfo": {"name": "only-name"}}));
+        assert_eq!(partial.name, "only-name");
+        assert_eq!(partial.version, "?");
+        assert_eq!(partial.protocol_version, "?");
+
+        let empty = parse_server_info(&json!({}));
+        assert_eq!(empty.name, "?");
+        assert_eq!(empty.version, "?");
+        assert_eq!(empty.protocol_version, "?");
+
+        // Empty/whitespace/non-string fields fall back to "?" too.
+        let blank = parse_server_info(&json!({
+            "protocolVersion": "  ",
+            "serverInfo": {"name": "", "version": 3},
+        }));
+        assert_eq!(blank.name, "?");
+        assert_eq!(blank.version, "?");
+        assert_eq!(blank.protocol_version, "?");
+    }
+
+    #[test]
+    fn conn_test_report_summary_cases() {
+        let server = ServerInfo {
+            name: "splunk-mcp-server".to_string(),
+            version: "1.2.3".to_string(),
+            protocol_version: "2025-03-26".to_string(),
+        };
+
+        // OK: single line, no warning, no error.
+        let ok = ConnTestReport {
+            server: server.clone(),
+            missing_tools: vec![],
+            tools_error: None,
+        };
+        assert_eq!(
+            ok.summary(),
+            "接続OK: splunk-mcp-server 1.2.3 (protocol 2025-03-26)"
+        );
+
+        // Missing tools: warning on a new line naming every missing tool.
+        let missing = ConnTestReport {
+            server: server.clone(),
+            missing_tools: vec!["splunk_submit_query", "splunk_cancel_query"],
+            tools_error: None,
+        };
+        let summary = missing.summary();
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), 2, "summary: {summary}");
+        assert_eq!(lines[0], "接続OK: splunk-mcp-server 1.2.3 (protocol 2025-03-26)");
+        assert!(lines[1].contains("splunk_submit_query"), "summary: {summary}");
+        assert!(lines[1].contains("splunk_cancel_query"), "summary: {summary}");
+
+        // tools/list failure: error line instead of the missing-tool warning.
+        let failed = ConnTestReport {
+            server,
+            missing_tools: vec![],
+            tools_error: Some("MCP error -32601: method not found".to_string()),
+        };
+        let summary = failed.summary();
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), 2, "summary: {summary}");
+        assert_eq!(lines[0], "接続OK: splunk-mcp-server 1.2.3 (protocol 2025-03-26)");
+        assert_eq!(lines[1], "tools/list 失敗: MCP error -32601: method not found");
     }
 }

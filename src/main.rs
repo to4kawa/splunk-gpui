@@ -217,6 +217,9 @@ struct SplunkFront {
     tz_offset_hours: i32,
     set_tz: Entity<TextInput>,
     persist_path: Option<std::path::PathBuf>,
+    conn_test_running: bool,
+    conn_test_result: Option<Result<String, String>>,
+    conn_test_id: usize,
 }
 
 impl Focusable for SplunkFront {
@@ -356,6 +359,9 @@ impl SplunkFront {
             tz_offset_hours: tz_initial,
             set_tz,
             persist_path,
+            conn_test_running: false,
+            conn_test_result: None,
+            conn_test_id: 0,
         }
     }
 
@@ -469,6 +475,9 @@ impl SplunkFront {
                         String::new()
                     }
                 );
+                if let Some(warning) = &o.warning {
+                    self.status = format!("{}  {warning}", self.status);
+                }
             }
             Err(e) => {
                 self.status = format!("MCPエラー: {e}");
@@ -902,13 +911,58 @@ impl SplunkFront {
         }
     }
 
-    fn apply_settings(&mut self, cx: &mut Context<Self>) {
-        let model = self.set_model.read(cx).text().trim().to_string();
-        self.cfg_model = if model.is_empty() { None } else { Some(model) };
+    /// MCP overrides built from the CURRENT drawer field values
+    /// (trimmed; empty -> `None`, falling back to env vars). Shared by
+    /// 保存 (`apply_settings`) and the connection test, which must not
+    /// save/apply anything.
+    fn drawer_mcp_overrides(&self, cx: &mut Context<Self>) -> crate::mcp::McpOverrides {
         let opt = |e: &Entity<TextInput>| -> Option<String> {
             let t = e.read(cx).text().trim().to_string();
             if t.is_empty() { None } else { Some(t) }
         };
+        crate::mcp::McpOverrides {
+            url: opt(&self.set_mcp_url),
+            authorization: opt(&self.set_mcp_auth),
+            cf_access_client_id: opt(&self.set_cf_access_client_id),
+            cf_access_client_secret: opt(&self.set_cf_access_client_secret),
+        }
+    }
+
+    /// Run the MCP connection test (initialize + tools/list) with the
+    /// drawer values as currently entered, off the UI thread. Results
+    /// from a superseded run (stale `conn_test_id`) are dropped.
+    fn start_conn_test(&mut self, cx: &mut Context<Self>) {
+        if self.conn_test_running {
+            return;
+        }
+        let ov = self.drawer_mcp_overrides(cx);
+        self.conn_test_running = true;
+        self.conn_test_result = None;
+        self.conn_test_id += 1;
+        let id = self.conn_test_id;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor()
+                .spawn(async move { crate::mcp::test_connection(&ov) })
+                .await;
+            let result = match r {
+                Ok(report) => Ok(report.summary()),
+                Err(e) => Err(e),
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.conn_test_id == id {
+                    view.conn_test_running = false;
+                    view.conn_test_result = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        let model = self.set_model.read(cx).text().trim().to_string();
+        self.cfg_model = if model.is_empty() { None } else { Some(model) };
         // CF-Access pair check on the drawer fields as entered: exactly
         // one of ID/secret set means neither header will be sent.
         let cf_id_text = self.set_cf_access_client_id.read(cx).text();
@@ -917,15 +971,14 @@ impl SplunkFront {
             Some(&cf_id_text),
             Some(&cf_secret_text),
         );
-        self.cfg_mcp = crate::mcp::McpOverrides {
-            url: opt(&self.set_mcp_url),
-            authorization: opt(&self.set_mcp_auth),
-            cf_access_client_id: opt(&self.set_cf_access_client_id),
-            cf_access_client_secret: opt(&self.set_cf_access_client_secret),
-        };
+        self.cfg_mcp = self.drawer_mcp_overrides(cx);
         // …and on the effective config (env base + these overrides).
         let cf_pair_incomplete = cf_pair_incomplete_input
             || crate::mcp::cf_access_overrides_pair_incomplete(&self.cfg_mcp);
+        let opt = |e: &Entity<TextInput>| -> Option<String> {
+            let t = e.read(cx).text().trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        };
         self.cfg_api_base = opt(&self.set_api_base);
         self.cfg_api_key = opt(&self.set_api_key);
         if let Ok(n) = self.set_tz.read(cx).text().trim().parse::<i32>() {
@@ -962,6 +1015,21 @@ impl SplunkFront {
             Some(&cf_id_text),
             Some(&cf_secret_text),
         );
+        // Connection-test result line under the button. Ok summaries that
+        // carry a missing-tool warning / tools/list failure are shown in
+        // DANGER; plain OK summaries use TEXT. Err is always DANGER.
+        let conn_test_result_el: AnyElement = match &self.conn_test_result {
+            Some(Ok(summary)) => {
+                let danger = summary.contains("⚠") || summary.contains("tools/list 失敗");
+                div().text_xs().text_color(rgb(if danger { DANGER } else { TEXT }))
+                    .child(summary.clone())
+                    .into_any_element()
+            }
+            Some(Err(e)) => div().text_xs().text_color(rgb(DANGER))
+                .child(format!("接続失敗: {e}"))
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
         div().id("settings-scroll").absolute().left_0().top_0().bottom_0().w(px(320.)).shadow_lg()
             .on_click(|_, _, cx| cx.stop_propagation())
             .px(px(12.)).py(px(12.))
@@ -1050,7 +1118,20 @@ impl SplunkFront {
                             .hover(|s| s.bg(rgb(BORDER)))
                             .on_click(cx.listener(|this, _, _, cx| this.apply_settings(cx)))
                             .child("保存"),
-                    ),
+                    )
+                    .child(
+                        div().id("settings-conn-test").px(px(12.)).py(px(5.)).rounded_md().cursor_pointer()
+                            .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER))
+                            .text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT))
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.start_conn_test(cx)))
+                            .child(if self.conn_test_running {
+                                "接続テスト中…"
+                            } else {
+                                "接続テスト"
+                            }),
+                    )
+                    .child(conn_test_result_el),
             )
             .into_any_element()
     }
@@ -2204,6 +2285,7 @@ mod tests {
             events: json!({"results": [sample_row()], "truncated": false}),
             fields: vec![json!({"field": "cf.country", "count": "2", "values": "[{\"value\":\"US\",\"count\":1},{\"value\":\"JP\",\"count\":1}]"})],
             timeline: vec![3, 1, 4],
+            warning: None,
         };
         window.update(cx, |view, _, cx| view.apply_outcome(Ok(outcome), None, cx)).unwrap();
         window.update(cx, |view, _, _| {
@@ -2224,6 +2306,7 @@ mod tests {
             events: json!({"results": [sample_row()], "truncated": false}),
             fields: vec![],
             timeline: vec![1],
+            warning: None,
         };
         window.update(cx, |view, _, cx| {
             view.apply_nl_outcome("search index=_test".into(), Ok(outcome), cx)
@@ -2577,5 +2660,51 @@ mod tests {
         cx.simulate_input(window.into(), "こんにちは");
         let text = window.update(cx, |view, _, cx| view.chat_input.read(cx).text()).unwrap();
         assert_eq!(text, "こんにちは");
+    }
+
+    #[gpui::test]
+    async fn drawer_mcp_overrides_reads_drawer_values(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        window.update(cx, |view, _, cx| {
+            view.set_mcp_url.update(cx, |i, cx| i.set_content("  https://mcp.example.invalid/mcp  ".into(), cx));
+            view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer drawer-token".into(), cx));
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-id-drawer".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("   ".into(), cx));
+            let ov = view.drawer_mcp_overrides(cx);
+            assert_eq!(ov.url.as_deref(), Some("https://mcp.example.invalid/mcp"));
+            assert_eq!(ov.authorization.as_deref(), Some("Bearer drawer-token"));
+            assert_eq!(ov.cf_access_client_id.as_deref(), Some("cf-id-drawer"));
+            // Whitespace-only counts as unset.
+            assert_eq!(ov.cf_access_client_secret, None);
+            // The helper only reads: applied config is touched only by 保存.
+            assert_eq!(view.cfg_mcp.authorization, None);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn conn_test_result_renders_without_panic(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SplunkFront::new(cx));
+        // Ok summary (with a missing-tool warning line): drawer renders it.
+        window.update(cx, |view, _, cx| {
+            view.settings_open = true;
+            view.conn_test_result = Some(Ok(
+                "接続OK: splunk-mcp-server 1.2.3 (protocol 2025-03-26)\n⚠ MCPサーバーに必要なツールがありません: splunk_submit_query（検索が失敗する可能性があります）".into(),
+            ));
+            cx.notify();
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |view, _, _| {
+            assert!(matches!(&view.conn_test_result, Some(Ok(s)) if s.contains("接続OK")));
+        }).unwrap();
+        // Err: drawer renders the failure line.
+        window.update(cx, |view, _, cx| {
+            view.conn_test_result = Some(Err("MCPサーバーへの接続に失敗しました（timeout）".into()));
+            cx.notify();
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(cx, |view, _, _| {
+            assert!(matches!(&view.conn_test_result, Some(Err(e)) if e.contains("接続に失敗")));
+            assert!(!view.conn_test_running);
+        }).unwrap();
     }
 }
