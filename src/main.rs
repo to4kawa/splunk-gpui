@@ -5,7 +5,9 @@
 //! grouped, single-value fields collapsed); detail panel overlays right
 //! when a row is selected.
 //! Connects directly to a Splunk MCP endpoint (URL + Bearer token from
-//! the settings UI or SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN).
+//! the settings UI or SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN, plus
+//! optional Cloudflare Access client id/secret from
+//! SPLUNK_GPUI_CF_ACCESS_CLIENT_ID / SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET).
 //! NL -> SPL generation uses an OpenAI-compatible API key directly.
 //! Before the first successful fetch, local mock rows are shown; the
 //! app never touches the server at startup.
@@ -61,8 +63,9 @@ enum ViewMode {
 }
 
 /// Non-secret settings persisted between restarts (MCP URL, LLM base/model,
-/// time zone). Credentials are NEVER persisted: tokens and API keys live in
-/// memory only (settings drawer or env vars, per session).
+/// time zone). Credentials are NEVER persisted: tokens, API keys, and
+/// Cloudflare Access client id/secret live in memory only (settings drawer
+/// or env vars, per session).
 #[derive(Clone, Default)]
 struct PersistedSettings {
     mcp_url: Option<String>,
@@ -209,6 +212,8 @@ struct SplunkFront {
     cfg_mcp: crate::mcp::McpOverrides,
     set_mcp_url: Entity<TextInput>,
     set_mcp_auth: Entity<TextInput>,
+    set_cf_access_client_id: Entity<TextInput>,
+    set_cf_access_client_secret: Entity<TextInput>,
     tz_offset_hours: i32,
     set_tz: Entity<TextInput>,
     persist_path: Option<std::path::PathBuf>,
@@ -254,6 +259,14 @@ impl SplunkFront {
         });
         let set_mcp_auth = cx.new(|cx| {
             let mut input = TextInput::new(cx, "Bearer トークン", env_cfg.authorization.as_deref().unwrap_or(""));
+            input.set_masked(true, cx);
+            input
+        });
+        let set_cf_access_client_id = cx.new(|cx| {
+            TextInput::new(cx, "CF-Access-Client-Id", env_cfg.cf_access_client_id.as_deref().unwrap_or(""))
+        });
+        let set_cf_access_client_secret = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "CF-Access-Client-Secret", env_cfg.cf_access_client_secret.as_deref().unwrap_or(""));
             input.set_masked(true, cx);
             input
         });
@@ -333,9 +346,13 @@ impl SplunkFront {
             cfg_mcp: crate::mcp::McpOverrides {
                 url: persisted.mcp_url.clone(),
                 authorization: None,
+                cf_access_client_id: None,
+                cf_access_client_secret: None,
             },
             set_mcp_url,
             set_mcp_auth,
+            set_cf_access_client_id,
+            set_cf_access_client_secret,
             tz_offset_hours: tz_initial,
             set_tz,
             persist_path,
@@ -895,6 +912,8 @@ impl SplunkFront {
         self.cfg_mcp = crate::mcp::McpOverrides {
             url: opt(&self.set_mcp_url),
             authorization: opt(&self.set_mcp_auth),
+            cf_access_client_id: opt(&self.set_cf_access_client_id),
+            cf_access_client_secret: opt(&self.set_cf_access_client_secret),
         };
         self.cfg_api_base = opt(&self.set_api_base);
         self.cfg_api_key = opt(&self.set_api_key);
@@ -972,6 +991,18 @@ impl SplunkFront {
                             .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
                             .child(self.set_mcp_auth.clone()),
                     )
+                    .child(div().text_xs().text_color(rgb(DIM)).child("CF-Access-Client-Id (Cloudflare Access)"))
+                    .child(
+                        div().flex().items_center().rounded_md()
+                            .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
+                            .child(self.set_cf_access_client_id.clone()),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).child("CF-Access-Client-Secret (Cloudflare Access)"))
+                    .child(
+                        div().flex().items_center().rounded_md()
+                            .border_1().border_color(rgb(BORDER)).bg(rgb(BG)).px(px(8.)).font_family(MONO)
+                            .child(self.set_cf_access_client_secret.clone()),
+                    )
                     .child(div().text_xs().text_color(rgb(DIM)).child("タイムゾーン (UTCからの時差: 時間)"))
                     .child(
                         div().flex().items_center().rounded_md()
@@ -979,7 +1010,7 @@ impl SplunkFront {
                             .child(self.set_tz.clone()),
                     )
                     .child(div().text_xs().text_color(rgb(DIM))
-                        .child("資格情報（トークン・APIキー）はこの起動中のみ有効で保存されません。MCP URL・APIベースURL・モデル・タイムゾーンは settings.json に保存され、次回起動時に読み込まれます。環境変数 SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN / SPLUNK_GPUI_API_KEY / SPLUNK_GPUI_API_BASE / SPLUNK_GPUI_MODEL / SPLUNK_GPUI_TZ_OFFSET_HOURS でも指定できます（起動時の初期値）。"))
+                        .child("資格情報（トークン・APIキー・CF-Access ID/シークレット）はこの起動中のみ有効で保存されません。MCP URL・APIベースURL・モデル・タイムゾーンは settings.json に保存され、次回起動時に読み込まれます。環境変数 SPLUNK_GPUI_MCP_URL / SPLUNK_GPUI_MCP_TOKEN / SPLUNK_GPUI_CF_ACCESS_CLIENT_ID / SPLUNK_GPUI_CF_ACCESS_CLIENT_SECRET / SPLUNK_GPUI_API_KEY / SPLUNK_GPUI_API_BASE / SPLUNK_GPUI_MODEL / SPLUNK_GPUI_TZ_OFFSET_HOURS でも指定できます（起動時の初期値）。"))
                     .child(
                         div().id("settings-save").px(px(12.)).py(px(5.)).rounded_md().cursor_pointer()
                             .bg(rgb(PANEL2)).border_1().border_color(rgb(BORDER))
@@ -2277,6 +2308,8 @@ mod tests {
         window.update(cx, |view, _, cx| {
             assert!(view.set_api_key.read(cx).is_masked());
             assert!(view.set_mcp_auth.read(cx).is_masked());
+            assert!(view.set_cf_access_client_secret.read(cx).is_masked());
+            assert!(!view.set_cf_access_client_id.read(cx).is_masked());
             assert!(!view.set_model.read(cx).is_masked());
             view.set_api_key.update(cx, |i, cx| i.set_content("sk-secret-123".into(), cx));
             view.settings_open = true;
@@ -2390,6 +2423,8 @@ mod tests {
             view.set_model.update(cx, |i, cx| i.set_content("test-model".into(), cx));
             view.set_mcp_url.update(cx, |i, cx| i.set_content("https://mcp.example.invalid/mcp".into(), cx));
             view.set_mcp_auth.update(cx, |i, cx| i.set_content("Bearer test-token".into(), cx));
+            view.set_cf_access_client_id.update(cx, |i, cx| i.set_content("cf-id-test".into(), cx));
+            view.set_cf_access_client_secret.update(cx, |i, cx| i.set_content("cf-secret-test".into(), cx));
             view.set_api_key.update(cx, |i, cx| i.set_content("sk-test".into(), cx));
             view.set_tz.update(cx, |i, cx| i.set_content("-5".into(), cx));
             view.settings_open = true;
@@ -2402,6 +2437,8 @@ mod tests {
             assert_eq!(view.cfg_model.as_deref(), Some("test-model"));
             assert_eq!(view.cfg_mcp.url.as_deref(), Some("https://mcp.example.invalid/mcp"));
             assert_eq!(view.cfg_mcp.authorization.as_deref(), Some("Bearer test-token"));
+            assert_eq!(view.cfg_mcp.cf_access_client_id.as_deref(), Some("cf-id-test"));
+            assert_eq!(view.cfg_mcp.cf_access_client_secret.as_deref(), Some("cf-secret-test"));
             assert_eq!(view.cfg_api_key.as_deref(), Some("sk-test"));
             assert_eq!(view.tz_offset_hours, -5);
             assert!(!view.settings_open);
@@ -2411,6 +2448,8 @@ mod tests {
             assert!(saved.contains("\"tz_offset_hours\": -5"), "saved: {saved}");
             assert!(!saved.contains("sk-test"), "API key must not be persisted");
             assert!(!saved.contains("test-token"), "MCP token must not be persisted");
+            assert!(!saved.contains("cf-id-test"), "CF Access client id must not be persisted");
+            assert!(!saved.contains("cf-secret-test"), "CF Access client secret must not be persisted");
             let _ = std::fs::remove_file(&persist);
         }).unwrap();
     }
