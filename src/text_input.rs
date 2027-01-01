@@ -603,8 +603,8 @@ impl Element for TextElement {
         const BULLET: &str = "•";
         let masked = input.masked && !content.is_empty();
         let (display_text, text_color) = if content.is_empty() {
-            // Placeholder in the app's dim tone (#9aa5b8 approx).
-            (input.placeholder.clone(), gpui::hsla(0.61, 0.14, 0.66, 1.0))
+            // Placeholder in the Blood theme's faint tone.
+            (input.placeholder.clone(), gpui::rgb(crate::FAINT))
         } else if masked {
             (BULLET.repeat(content.chars().count()).into(), style.color)
         } else {

@@ -36,16 +36,18 @@ use mock::*;
 use profiles::{load_persisted_from, save_persisted_to, PersistedSettings};
 use text_input::TextInput;
 
-// Color tokens (8): background 3 layers, border, text 2 levels, accent 1, danger 1.
-// Accent (desaturated orange) is reserved for the currently selected condition/window.
-const BG: u32 = 0x131722;
-const PANEL: u32 = 0x1b2130;
-const PANEL2: u32 = 0x252e42;
-const BORDER: u32 = 0x3d4a66;
-const TEXT: u32 = 0xe0e0e0;
-const DIM: u32 = 0x9aa5b8;
-const ACCENT: u32 = 0xe08d51;
-const DANGER: u32 = 0xe8655a;
+// Color tokens aligned with Blood's dark theme (pkg/ui/tokens/theme.blood):
+// neutral hue-255 surfaces stepped by lightness, three text greys, one red
+// accent reserved for the currently selected condition/window.
+const BG: u32 = 0x080b0f;
+const PANEL: u32 = 0x15191e;
+const PANEL2: u32 = 0x1d2126;
+const BORDER: u32 = 0x232930;
+const TEXT: u32 = 0xdee2e7;
+const DIM: u32 = 0x9a9fa6;
+const FAINT: u32 = 0x73787f;
+const ACCENT: u32 = 0xe8605b;
+const DANGER: u32 = 0xfb9890;
 const MONO: &str = "Consolas";
 
 #[derive(Clone, Copy)]
@@ -111,7 +113,7 @@ fn boss_btn(id: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
     div().id(id).px(px(8.)).py(px(2.)).rounded_sm().cursor_pointer().text_xs()
         .bg(rgb(if active { ACCENT } else { PANEL2 }))
         .border_1().border_color(rgb(BORDER))
-        .text_color(rgb(if active { 0x1a1206 } else { TEXT }))
+        .text_color(rgb(if active { 0x14090a } else { TEXT }))
         .hover(|s| s.bg(rgb(BORDER)))
 }
 
@@ -1347,7 +1349,7 @@ impl SplunkFront {
                                 .px(px(8.)).py(px(3.)).rounded_sm().cursor_pointer()
                                 .bg(rgb(if active { ACCENT } else { PANEL2 }))
                                 .border_1().border_color(rgb(BORDER))
-                                .text_xs().text_color(rgb(if active { 0x1a1206 } else { TEXT }))
+                                .text_xs().text_color(rgb(if active { 0x14090a } else { TEXT }))
                                 .hover(|s| s.bg(rgb(BORDER)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.switch_to_profile(&pname_switch, cx)
@@ -1623,7 +1625,7 @@ impl SplunkFront {
                             .bg(rgb(if self.boss_mode { ACCENT } else { PANEL2 }))
                             .border_1().border_color(rgb(BORDER))
                             .text_xs().font_weight(FontWeight::BOLD)
-                            .text_color(rgb(if self.boss_mode { 0x1a1206 } else { DIM }))
+                            .text_color(rgb(if self.boss_mode { 0x14090a } else { DIM }))
                             .hover(|s| s.bg(rgb(BORDER)))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_boss(cx)))
                             .child(if self.boss_mode { "復帰" } else { "休憩" }),
@@ -1644,7 +1646,7 @@ impl SplunkFront {
                     .bg(rgb(if self.grep_mode { ACCENT } else { PANEL2 }))
                     .border_1().border_color(rgb(BORDER))
                     .text_xs().font_weight(FontWeight::BOLD)
-                    .text_color(rgb(if self.grep_mode { 0x1a1206 } else { DIM }))
+                    .text_color(rgb(if self.grep_mode { 0x14090a } else { DIM }))
                     .hover(|s| s.bg(rgb(BORDER)))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_grep_mode(window, cx)))
                     .child(if self.grep_mode { "GREP" } else { "SPL" }),
@@ -2327,7 +2329,7 @@ impl Render for SplunkFront {
                 .id("boss")
                 .size_full()
                 .relative()
-                .bg(rgb(0x0b0e13))
+                .bg(rgb(0x080b0f))
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_boss(cx)))
@@ -2437,7 +2439,7 @@ impl Render for SplunkFront {
                         .child(
                             div().id("rest-banner-go").px(px(8.)).py(px(2.)).rounded_sm()
                                 .bg(rgb(ACCENT)).text_xs().font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0x1a1206)).cursor_pointer()
+                                .text_color(rgb(0x14090a)).cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_break_timer(Some(20));
